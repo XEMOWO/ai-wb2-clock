@@ -4,9 +4,9 @@
 
 <img src="images/clock-banner.svg" alt="WB2-clock" width="860">
 
-**Ai-WB2 桌面时钟 · Desktop Clock on Ai-WB2 (BL602)**
+**Desktop Clock on Ai-WB2 (BL602)**
 
-RISC-V 240MHz · ST7789 **172×320** 全彩屏 · LVGL 8 · WiFi + SNTP 自动校时
+RISC-V 240MHz · ST7789 **172×320** LCD · LVGL 8 · WiFi + SNTP
 
 [![Language](https://img.shields.io/badge/Language-C-blue?style=flat-square&logo=c)](.)
 [![Chip](https://img.shields.io/badge/Chip-Ai--WB2_(BL602)-00a4e4?style=flat-square)](.)
@@ -16,60 +16,209 @@ RISC-V 240MHz · ST7789 **172×320** 全彩屏 · LVGL 8 · WiFi + SNTP 自动�
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%E2%80%A2%20Linux%20%E2%80%A2%20WSL-0ea5e9?style=flat-square)](.)
 [![Release](https://img.shields.io/badge/Release-v1.0.0-22d3ee?style=flat-square)](https://github.com/XEMOWO/ai-wb2-clock/releases)
 
+**[🇬🇧 English](#readme-en) · [🇨🇳 中文](#readme-zh)**
+
 </div>
 
-一个用 **Ai-WB2 (BL602)** 做的桌面时钟：GUI Guider 设计的 LVGL 界面、天气图标、
+<a id="readme-en"></a>
+
+---
+
+## 📖 English
+
+An LVGL desktop clock built on **Ai-WB2 (BL602)**: a GUI Guider designed UI with
+weather icons, temperature / humidity display, WiFi + SNTP automatic time sync,
+and configuration via UART commands with flash persistence.
+
+### ✨ Features
+
+| Feature | Details |
+|---------|---------|
+| 🖥️ Display | Full-color **172×320** LCD over software SPI |
+| 🎨 UI | GUI Guider designed interface on **LVGL 8** |
+| 🌤️ Info | Weather icons + temperature / humidity |
+| 📶 Network | WiFi + SNTP automatic time sync |
+| ⌨️ Commands | xcmd UART commands — change WiFi / city on the fly |
+| 💾 Storage | easyflash persistence — settings survive power-off |
+| 🪟 Flashing | One-click Windows flashing (zero install) |
+| 🐧 Platform | Linux / WSL / MSYS2 supported |
+
+### 🔌 Wiring
+
+| ST7789 | WB2 Pin | | ST7789 | WB2 Pin |
+|--------|---------|---|--------|---------|
+| SCL (SCK) | **GPIO 3** | | VCC | **3.3V** |
+| SDA (MOSI) | **GPIO 12** | | GND | **GND** |
+| CS | **GPIO 14** | | DC | **GPIO 4** |
+| RST | **GPIO 17** | | — | — |
+
+> ⚠️ Wrong pins won't damage the board — but never reverse **VCC/GND**.
+
+### 🚀 Quick Start
+
+**Method 1 — Windows one-click (zero install)**
+
+1. Download **WB2-clock.zip** from [Releases](https://github.com/XEMOWO/ai-wb2-clock/releases) *(tools & 70+ flash configs included — nothing to install)*
+2. Extract → open `Windows烧录/` → double-click `一键烧录.bat`
+3. Enter the COM port (e.g. `COM3` from Device Manager)
+4. When prompted: **hold BOOT → tap RST → release BOOT**
+5. Done — it flashes automatically!
+
+**Method 2 — Linux / WSL script**
+
+```bash
+./flash.sh                     # build → pick port → pick baud → flash
+./flash.sh /dev/ttyUSB0 921600 # no interaction
+./flash.sh --no-sync           # code-only changes, skip UI sync
+```
+
+> Serial permission (once): `sudo usermod -aG dialout $USER`
+> If flashing stalls: **hold BOOT → tap RST** to re-enter download mode.
+
+**Method 3 — build from source**
+
+```bash
+git clone https://github.com/XEMOWO/ai-wb2-clock
+cd ai-wb2-clock
+
+make -j8                       # build only
+make flash SERIAL_PORT=/dev/ttyUSB0 SERIAL_BAUDRATE=921600
+```
+
+<details>
+<summary><b>🧰 Set up a custom SDK environment</b> (click to expand)</summary>
+
+1. **Clone the SDK + submodules**
+
+```bash
+git clone https://gitee.com/Ai-Thinker-Open/Ai-Thinker-WB2
+cd Ai-Thinker-WB2
+git submodule update --init --recursive    # toolchain + flash tool — required!
+```
+
+2. **Apply a required patch** (otherwise colors are all wrong)
+
+GUI Guider exports RGB565 little-endian images, but the SDK defaults to `LV_COLOR_16_SWAP=1`:
+
+```bash
+sed -i 's/#define LV_COLOR_16_SWAP 1/#define LV_COLOR_16_SWAP 0/' \
+    components/stage/lvgl/lv_conf.h
+```
+
+3. **Place the project** (either way)
+
+```bash
+# A (recommended): inside the SDK's applications dir — path auto-detected
+cp -r WB2-clock applications/xemowo/
+
+# B: anywhere, point to the SDK manually
+export BL60X_SDK_PATH=/path/to/Ai-Thinker-WB2
+```
+
+> SDK path resolution: env `BL60X_SDK_PATH` → parent-dir auto-detect → Makefile fallback.
+
+4. **Flash**: chip **BL602**, flash size **2M**, file `build_out/WB2-clock.bin`.
+
+</details>
+
+### 📁 Project Structure
+
+```
+WB2-clock/
+├── Makefile              # Build entry (auto SDK path resolution)
+├── proj_config.mk        # Chip/feature config (2M flash, WiFi, LVGL…)
+├── flash.sh              # One-click: sync UI + build + flash
+├── sync_gui.sh           # GUI Guider → project sync (UI devs only)
+├── Windows烧录/           # Windows zero-install flashing (self-contained)
+└── WB2-clock/            # Source (dir name must match outer dir)
+    ├── main.c            # Entry: LCD(software SPI) + LVGL + WiFi + SNTP
+    ├── custom/           # ⚠ Hand-written code, never synced by GUI Guider
+    │   ├── custom.c/h    # Business logic (weather, widgets)
+    │   └── lv_font_cn.c  # Chinese font
+    ├── generated/        # GUI Guider output (LVGL 9→8 converted)
+    ├── assets/           # Fonts / images
+    └── xcmd/             # UART commands + easyflash config storage
+```
+
+### ⚙️ Configuration
+
+| Item | Default | Where to change |
+|------|---------|-----------------|
+| WiFi SSID | `FAE@Seahi` | `DEFAULT_SSID` in `WB2-clock/xcmd/cfg_store.c`, or live via xcmd |
+| WiFi password | `fae12345678` | `DEFAULT_PWD` |
+| City (weather) | `440306` Shenzhen Bao'an | `DEFAULT_CITY` |
+| UART (log/xcmd) | 115200 8N1 | hardware connection |
+
+> Config is stored in flash (easyflash) and survives reboot.
+
+### 🧑‍💻 For Developers
+
+- **`custom/` is never synced** by GUI Guider (disabled in the script) — edit it directly
+- **Change UI**: edit in GUI Guider (LVGL 9) → `./sync_gui.sh` (auto LVGL 9→8 conversion) → `./flash.sh`
+- **Code-only changes**: `./flash.sh --no-sync`
+- GUI Guider project path: `SRC` variable at the top of `sync_gui.sh` (local-only)
+
+### ❓ FAQ
+
+| Problem | Solution |
+|---------|----------|
+| Flashing stuck waiting for device | **hold BOOT → tap RST** to re-enter download mode |
+| Colors all wrong | `LV_COLOR_16_SWAP` must be **0** in `lv_conf.h` (see patch) |
+| Cannot connect to WiFi | Check SSID/password (`cfg_store.c` defaults / xcmd) |
+| `BL60X_SDK_PATH` errors | Check SDK path (see "custom SDK environment") |
+| No COM port in Device Manager | Install **CH340 driver**, replug USB |
+| `BFLB FLASH MATCH TYPE FAIL` | Log `readdata: b'xxxxxxxx'` → take first 6 hex digits (e.g. `5e4016`) → copy a `.conf` from `Windows烧录/utils/flash/bl602/` and rename it `<MODEL>_<first6>.conf` |
+
+---
+
+<a id="readme-zh"></a>
+
+<div align="center">
+
+# 🇨🇳 中文版
+
+</div>
+
+## 📖 中文
+
+基于 **Ai-WB2 (BL602)** 的桌面时钟：GUI Guider 设计的 LVGL 界面、天气图标、
 大气温湿度显示、WiFi 连网 + SNTP 自动校时，配置通过串口命令随时改、断电不丢。
 
-*An LVGL desktop clock on Ai-WB2: weather icons, temp/humidity, WiFi + SNTP
-auto-sync, configurable via UART commands with flash persistence.*
+### ✨ 特性
 
----
+| 特性 | 说明 |
+|------|------|
+| 🖥️ 屏幕 | **172×320** 全彩 LCD（软件 SPI） |
+| 🎨 界面 | GUI Guider 设计，**LVGL 8** |
+| 🌤️ 信息 | 天气图标 + 大气温湿度 |
+| 📶 联网 | WiFi + SNTP 自动校时 |
+| ⌨️ 命令 | xcmd 串口命令，在线改 WiFi / 城市 |
+| 💾 存储 | easyflash 持久化，断电不丢 |
+| 🪟 烧录 | Windows 一键烧录（零安装） |
+| 🐧 平台 | Linux / WSL / MSYS2 |
 
-## ✨ 特性 / Features
-
-| 🇨🇳 中文 | 🇬🇧 English |
-|---------|------------|
-| 🖥️ 172×320 全彩 LCD（软件 SPI） | Full-color 172×320 LCD (software SPI) |
-| 🎨 GUI Guider 设计的 LVGL 8 界面 | GUI Guider designed UI on LVGL 8 |
-| 🌤️ 天气图标 + 大气温湿度显示 | Weather icons + temperature / humidity |
-| 📶 WiFi + SNTP 自动校时 | WiFi + SNTP automatic time sync |
-| ⌨️ xcmd 串口命令，在线改 WiFi / 城市 | xcmd UART commands — WiFi / city on the fly |
-| 💾 easyflash 持久化，断电不丢 | easyflash persistence — survives power-off |
-| 🪟 Windows 一键烧录（零安装） | One-click Windows flashing (zero install) |
-
----
-
-## 🔌 接线 / Wiring
+### 🔌 接线
 
 | ST7789 屏 | WB2 引脚 | | ST7789 屏 | WB2 引脚 |
 |-----------|---------|---|-----------|---------|
-| SCL (SCK) | **GPIO 3** | | VCC       | **3.3V** |
-| SDA (MOSI)| **GPIO 12** | | GND       | **GND** |
-| CS        | **GPIO 14** | | DC        | **GPIO 4** |
-| RST       | **GPIO 17** | | —         | —       |
+| SCL (SCK) | **GPIO 3** | | VCC | **3.3V** |
+| SDA (MOSI) | **GPIO 12** | | GND | **GND** |
+| CS | **GPIO 14** | | DC | **GPIO 4** |
+| RST | **GPIO 17** | | — | — |
 
 > ⚠️ 接错线不会烧板，但 **VCC/GND 千万别反接**。
-> ⚠️ Wrong pins won't damage the board — but never reverse **VCC/GND**.
 
----
+### 🚀 快速开始
 
-## 🚀 快速开始 / Quick Start
+**方法一：Windows 一键烧录（零安装）**
 
-### 方法一：Windows 原生 — 一键烧录（零安装）
+1. 从 [Releases](https://github.com/XEMOWO/ai-wb2-clock/releases) 下载 **WB2-clock.zip**（完整发行包，烧录工具 + 70+ 型号 flash 配置全内置，什么都不用装）
+2. 解压 → 打开 `Windows烧录/` → **双击 `一键烧录.bat`**
+3. 输入串口号（设备管理器查看，如 `COM3`）
+4. 提示时**按住 BOOT → 按一下 RST → 松开 BOOT**
+5. 自动烧完，开机！
 
-| 步骤 | 操作 |
-|------|------|
-| 1️⃣ | 下载 [Releases](https://github.com/XEMOWO/ai-wb2-clock/releases) 里的 **WB2-clock.zip**（完整发行包，工具全内置） |
-| 2️⃣ | 解压 → 打开 `Windows烧录/` → **双击 `一键烧录.bat`** |
-| 3️⃣ | 输入串口号（设备管理器看，如 `COM3`） |
-| 4️⃣ | 提示时**按住 BOOT → 按一下 RST → 松开 BOOT** |
-| 5️⃣ | 自动烧完，开机！ |
-
-> 包内已内置烧录工具 + 70+ 型号 flash 配置，**什么都不用装**。
-> *Tools & 70+ flash configs included — **nothing to install**.*
-
-### 方法二：Linux / WSL — 一键脚本
+**方法二：Linux / WSL 脚本**
 
 ```bash
 ./flash.sh                     # 编译 → 选串口 → 选波特率 → 烧录
@@ -80,7 +229,7 @@ auto-sync, configurable via UART commands with flash persistence.*
 > 串口权限（一次）：`sudo usermod -aG dialout $USER`
 > 卡住时：**按住 BOOT → 按 RST** 重新进入下载模式。
 
-### 方法三：从源码编译（开发）
+**方法三：从源码编译**
 
 ```bash
 git clone https://github.com/XEMOWO/ai-wb2-clock
@@ -89,8 +238,6 @@ cd ai-wb2-clock
 make -j8                       # 只编译
 make flash SERIAL_PORT=/dev/ttyUSB0 SERIAL_BAUDRATE=921600
 ```
-
----
 
 <details>
 <summary><b>🧰 用官方 SDK 自己搭环境</b>（点击展开）</summary>
@@ -128,9 +275,7 @@ export BL60X_SDK_PATH=/你的/Ai-Thinker-WB2 路径
 
 </details>
 
----
-
-## 📁 项目结构 / Structure
+### 📁 项目结构
 
 ```
 WB2-clock/
@@ -149,9 +294,7 @@ WB2-clock/
     └── xcmd/             # 串口命令 + easyflash 配置存储
 ```
 
----
-
-## ⚙️ 配置 / Configuration
+### ⚙️ 配置
 
 | 配置项 | 默认值 | 改哪里 |
 |--------|--------|--------|
@@ -160,27 +303,23 @@ WB2-clock/
 | 城市（天气） | `440306` 深圳宝安 | `DEFAULT_CITY` |
 | 串口（日志/xcmd） | 115200 8N1 | 硬件连接 |
 
-> 配置存 flash（easyflash），在线改完重启不丢。串口命令列表见 `xcmd/`。
+> 配置存 flash（easyflash），在线改完重启不丢。
 
----
-
-## 🧑‍💻 开发者注意事项 / For Developers
+### 🧑‍💻 开发者注意事项
 
 - **`custom/` 不会也不该被 GUI Guider 同步**（脚本已禁用），直接编辑即可
 - **改 UI**：GUI Guider（LVGL 9）改 → `./sync_gui.sh`（自动 LVGL 9→8 转换）→ `./flash.sh`
 - **只改业务代码**：`./flash.sh --no-sync`
 - GUI Guider 工程路径在 `sync_gui.sh` 顶部 `SRC` 变量（仅本机有效）
 
----
-
-## ❓ FAQ
+### ❓ FAQ
 
 | 现象 | 解决 |
 |------|------|
 | 烧录卡在等待设备 | 按住 **BOOT** 再按 **RST**，重新进入下载模式 |
 | 图片颜色全错 | `lv_conf.h` 里 `LV_COLOR_16_SWAP` 必须是 **0**（见补丁） |
 | 连不上 WiFi | 检查 SSID/密码（`cfg_store.c` 默认值 / xcmd 修改） |
-| 编译报 `BL60X_SDK_PATH` 错误 | 检查 SDK 路径（见"用官方 SDK 搭环境"） |
+| 编译报 `BL60X_SDK_PATH` 错误 | 检查 SDK 路径（见"搭环境"） |
 | 设备管理器看不到串口 | 装 **CH340 驱动**，重新插拔 |
 | 报 `BFLB FLASH MATCH TYPE FAIL` | 日志 `readdata: b'xxxxxxxx'` 取前 6 位（如 `5e4016`），在 `Windows烧录/utils/flash/bl602/` 复制一个 `.conf` 改名为 `<型号>_<前6位>.conf` |
 
