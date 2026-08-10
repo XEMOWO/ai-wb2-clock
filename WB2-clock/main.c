@@ -146,6 +146,7 @@ static void weather_task(void *pv)
 static void mon_task(void *pv)
 {
     int8_t last = -2;            /* 上次渲染的状态 */
+    uint8_t blink_on = 1;        /* 闪烁相位 */
 
     vTaskDelay(pdMS_TO_TICKS(3000));
     while (1) {
@@ -163,29 +164,34 @@ static void mon_task(void *pv)
             continue;
         }
         int8_t st = g_lamp_status;
-        if (st == last) {       /* 状态没变: 不碰 UI, 避免干扰闪烁节奏 */
-            vTaskDelay(pdMS_TO_TICKS(200));
-            continue;
+        if (st != last) {       /* 状态变化: 重设颜色 */
+            last = st;
+            uint32_t color = 0x607D8B;   /* 灰: 无状态推送 */
+            if (st == 0) {
+                color = 0xFFC107;        /* 黄: 透明度由本任务闪烁控制 */
+            } else if (st == 1 || st == 2) {
+                color = 0xFFC107;        /* 黄常亮 */
+            } else if (st == 3) {
+                color = 0x4CAF50;        /* 绿 */
+            } else if (st == 4) {
+                color = 0xF44336;        /* 红 */
+            }
+            xSemaphoreTake(lvgl_mutex, portMAX_DELAY);
+            lv_obj_set_style_bg_color(guider_ui.screen.label_1,
+                lv_color_hex(color), LV_PART_MAIN | LV_STATE_DEFAULT);
+            if (st != 0)   /* 闪烁时透明度由本任务控制, 不覆盖 */
+                lv_obj_set_style_bg_opa(guider_ui.screen.label_1,
+                    LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
+            xSemaphoreGive(lvgl_mutex);
         }
-        last = st;
-        uint32_t color = 0x607D8B;   /* 灰: 无状态推送 */
-        if (st == 0) {
-            color = 0xFFC107;        /* 黄: 透明度由主循环闪烁控制 */
-        } else if (st == 1 || st == 2) {
-            color = 0xFFC107;        /* 黄常亮 */
-        } else if (st == 3) {
-            color = 0x4CAF50;        /* 绿 */
-        } else if (st == 4) {
-            color = 0xF44336;        /* 红 */
-        }
-        xSemaphoreTake(lvgl_mutex, portMAX_DELAY);
-        lv_obj_set_style_bg_color(guider_ui.screen.label_1,
-            lv_color_hex(color), LV_PART_MAIN | LV_STATE_DEFAULT);
-        if (st != 0)   /* 闪烁时透明度由主循环管理, 不覆盖 */
+        if (st == 0) {      /* 思考中: 500ms 精确翻转明暗 (任务延时, 不依赖主循环) */
+            blink_on = !blink_on;
+            xSemaphoreTake(lvgl_mutex, portMAX_DELAY);
             lv_obj_set_style_bg_opa(guider_ui.screen.label_1,
-                LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
-        xSemaphoreGive(lvgl_mutex);
-        vTaskDelay(pdMS_TO_TICKS(100));
+                blink_on ? LV_OPA_COVER : (uint8_t)15, LV_PART_MAIN | LV_STATE_DEFAULT);
+            xSemaphoreGive(lvgl_mutex);
+        }
+        vTaskDelay(pdMS_TO_TICKS(500));
     }
 }
 
@@ -313,17 +319,6 @@ void main(void)
         vTaskDelay(pdMS_TO_TICKS(5));
         xSemaphoreTake(lvgl_mutex, portMAX_DELAY);
         lv_timer_handler();
-
-        /* Claude 状态灯闪烁: 500ms 亮/暗 (主循环 5ms 稳定驱动) */
-        if (g_cfg.mon_on && g_lamp_status == 0) {
-            static uint8_t last_fl = 0xff;
-            uint8_t fl = (uint8_t)((lv_tick_get() / 500) & 1);
-            if (fl != last_fl) {
-                last_fl = fl;
-                lv_obj_set_style_bg_opa(guider_ui.screen.label_1,
-                    fl ? LV_OPA_COVER : (uint8_t)30, LV_PART_MAIN | LV_STATE_DEFAULT);
-            }
-        }
 
         /* 更新时/分/秒 */
         static char prev[32];
