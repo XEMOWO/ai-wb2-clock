@@ -1,0 +1,310 @@
+/**
+ * @brief xcmd — 串口命令协议实现
+ *
+ * RX 接入方式照抄 SDK CLI: aos_open("/dev/ttyS0") + aos_poll_read_fd
+ * (参考 components/platform/soc/bl602/bl602/bfl_main.c:227)
+ * 与 printf 日志共用 UART0 (2M bps),协议行以 "#X" 开头区分。
+ */
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
+#include <aos/kernel.h>
+#include <aos/yloop.h>
+#include <vfs.h>
+#include <FreeRTOS.h>
+#include <task.h>
+#include <wifi_mgmr_ext.h>
+#include <sntp.h>
+#include <utils_time.h>
+#include "xcmd.h"
+#include "cfg_store.h"
+
+#define XCMD_LINE_MAX 512
+#define FW_VER "WB2-clock 1.0"
+
+static int fd_console = -1;
+static uint8_t line_buf[XCMD_LINE_MAX];
+static uint16_t line_len = 0;
+
+static char s_ip_buf[16] = "-";
+
+/* ===== hex 编解码 ===== */
+
+static int hex_val(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* 解码 hex 串到 out,返回字节数;遇到非法字符停止 */
+static int hex_decode(const char *hex, char *out, int max)
+{
+    int n = 0;
+
+    while (n < max && hex[0] && hex[1]) {
+        int hi = hex_val(hex[0]), lo = hex_val(hex[1]);
+        if (hi < 0 || lo < 0) break;
+        out[n++] = (char)((hi << 4) | lo);
+        hex += 2;
+    }
+    out[n] = 0;
+    return n;
+}
+
+/* 编码字符串为小写 hex 到 out,返回输出长度(不含结尾 0) */
+static int hex_encode(const char *s, char *out)
+{
+    int n = 0;
+
+    while (*s) {
+        out[n++] = "0123456789abcdef"[((uint8_t)*s >> 4) & 0x0f];
+        out[n++] = "0123456789abcdef"[((uint8_t)*s) & 0x0f];
+        s++;
+    }
+    out[n] = 0;
+    return n;
+}
+
+/* ===== 响应输出 ===== */
+
+static void ack(const char *res, const char *cmd, const char *data)
+{
+    if (data && data[0])
+        printf("#XA,%s,%s,%s\r\n", res, cmd, data);
+    else
+        printf("#XA,%s,%s\r\n", res, cmd);
+}
+
+static void ack_err(const char *cmd, const char *msg)
+{
+    char h[128];
+
+    hex_encode(msg, h);
+    ack("ERR", cmd, h);
+}
+
+/* ===== 命令处理 ===== */
+
+static void xcmd_wifi_reconnect(void)
+{
+    wifi_interface_t iface = wifi_mgmr_sta_enable();
+    wifi_mgmr_sta_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(100));
+    wifi_mgmr_sta_connect(&iface, g_cfg.ssid, g_cfg.pwd, NULL, NULL, 0, 0);
+}
+
+static void cmd_cfg(char **args, int nargs)
+{
+    char ssid[33] = {0}, pwd[65] = {0}, city[16] = {0};
+    int sn, pn, cn;
+    char h1[96], h2[64], data[176];
+
+    if (nargs < 4) { ack_err("CFG", "no args"); return; }
+    sn = hex_decode(args[1], ssid, sizeof(ssid) - 1);
+    pn = hex_decode(args[2], pwd, sizeof(pwd) - 1);
+    cn = hex_decode(args[3], city, sizeof(city) - 1);
+    if (sn == 0 && pn == 0 && cn == 0) { ack_err("CFG", "no data"); return; }
+    if (sn > 32) { ack_err("CFG", "ssid>32"); return; }
+    if (pn > 64) { ack_err("CFG", "pwd>64"); return; }
+
+    if (sn > 0) strcpy(g_cfg.ssid, ssid);
+    if (pn > 0) strcpy(g_cfg.pwd, pwd);
+    if (cn > 0) strcpy(g_cfg.city, city);
+    if (cfg_save(&g_cfg) != 0) { ack_err("CFG", "ef save fail"); return; }
+
+    hex_encode(g_cfg.ssid, h1);
+    hex_encode(g_cfg.city, h2);
+    snprintf(data, sizeof(data), "%s,%s", h1, h2);
+    ack("OK", "CFG", data);
+
+    g_cfg_dirty = 1;   /* weather_task 下一轮立即重查 */
+    xcmd_wifi_reconnect();
+}
+
+static void cmd_city(char **args, int nargs)
+{
+    char city[16] = {0};
+    int cn;
+    char h[64];
+
+    if (nargs < 2) { ack_err("CITY", "no args"); return; }
+    cn = hex_decode(args[1], city, sizeof(city) - 1);
+    if (cn == 0 || cn > 15) { ack_err("CITY", "bad city"); return; }
+    strcpy(g_cfg.city, city);
+    if (cfg_save(&g_cfg) != 0) { ack_err("CITY", "ef save fail"); return; }
+
+    hex_encode(g_cfg.city, h);
+    ack("OK", "CITY", h);
+    g_cfg_dirty = 1;
+}
+
+/* Claude Code 状态监控开关: #XMON,<0|1> */
+static void cmd_mon(char **args, int nargs)
+{
+    if (nargs < 2) { ack_err("MON", "no args"); return; }
+    g_cfg.mon_on = (args[1][0] == '1') ? 1 : 0;
+    if (cfg_save(&g_cfg) != 0) { ack_err("MON", "ef save fail"); return; }
+    ack("OK", "MON", g_cfg.mon_on ? "on" : "off");
+}
+
+/* Claude Code 状态灯: #XLAMP,<0-4> (0=呼吸 1/2=黄 3=绿 4=红) */
+static void cmd_lamp(char **args, int nargs)
+{
+    if (nargs < 2 || args[1][0] < '0' || args[1][0] > '4' || args[1][1] != 0) {
+        ack_err("LAMP", "bad value"); return;
+    }
+    g_lamp_status = (int8_t)(args[1][0] - '0');
+    ack("OK", "LAMP", args[1]);
+}
+
+static const char *state_name(int st)
+{
+    switch (st) {
+        case WIFI_STATE_IDLE:                 return "IDLE";
+        case WIFI_STATE_CONNECTING:           return "CONNECTING";
+        case WIFI_STATE_CONNECTED_IP_GETTING: return "CONNECTED_IP_GETTING";
+        case WIFI_STATE_CONNECTED_IP_GOT:     return "CONNECTED_IP_GOT";
+        case WIFI_STATE_DISCONNECT:           return "DISCONNECT";
+        case WIFI_STATE_PSK_ERROR:            return "PSK_ERROR";
+        case WIFI_STATE_NO_AP_FOUND:          return "NO_AP_FOUND";
+        case WIFI_STATE_IFDOWN:               return "IFDOWN";
+        default:                              return "UNKNOWN";
+    }
+}
+
+static void cmd_sta(void)
+{
+    int st = WIFI_STATE_UNKNOWN;
+    uint32_t a = 0, gw = 0, mask = 0;
+    int rssi = -127;
+    uint32_t sec = 0, frag = 0;
+    char ip[16] = "-", tim[24] = "-";
+    char sh[96], ch[64];
+
+    wifi_mgmr_sta_state_get(&st);
+    if (wifi_mgmr_sta_ip_get(&a, &gw, &mask) == 0 && a) {
+        snprintf(ip, sizeof(ip), "%u.%u.%u.%u",
+                 a & 0xff, (a >> 8) & 0xff, (a >> 16) & 0xff, (a >> 24) & 0xff);
+    }
+    wifi_mgmr_rssi_get(&rssi);
+    sntp_get_time(&sec, &frag);
+    if (sec > 1000000000) {
+        utils_time_date_t d;
+        utils_time_date_from_epoch(sec + 8 * 3600, &d);
+        snprintf(tim, sizeof(tim), "%04d-%02d-%02d %02d:%02d:%02d",
+                 d.ntp_year, d.ntp_month, d.ntp_date,
+                 d.ntp_hour, d.ntp_minute, d.ntp_second);
+    }
+    hex_encode(g_cfg.ssid, sh);
+    hex_encode(g_cfg.city, ch);
+    printf("#XST,%s,%s,%s,%d,%s,%s\r\n", state_name(st), sh, ip, rssi, tim, ch);
+}
+
+/* ===== 行分发 ===== */
+
+static void xcmd_dispatch(void)
+{
+    char *rest = (char *)line_buf + 2;
+    char *args[4];
+    int nargs = 0;
+    char *p;
+
+    line_buf[line_len] = '\0';   /* 确保字符串终止,防上次残留污染 */
+    printf("[XCMD] rx(%d):", line_len);
+    for (int i = 0; i < line_len; i++) printf(" %02X", line_buf[i]);
+    printf("\r\n");
+
+    args[nargs++] = rest;
+    for (p = rest; *p && nargs < 4; p++) {
+        if (*p == ',') { *p = 0; args[nargs++] = p + 1; }
+    }
+    if (nargs < 1) return;
+
+    if      (strcmp(args[0], "PING") == 0) ack("OK", "PING", NULL);
+    else if (strcmp(args[0], "VER")  == 0) {
+        char h[64];
+        hex_encode(FW_VER, h);
+        ack("OK", "VER", h);
+    }
+    else if (strcmp(args[0], "CFG")  == 0) cmd_cfg(args, nargs);
+    else if (strcmp(args[0], "CITY") == 0) cmd_city(args, nargs);
+    else if (strcmp(args[0], "STA")  == 0) cmd_sta();
+    else if (strcmp(args[0], "MON")  == 0) cmd_mon(args, nargs);
+    else if (strcmp(args[0], "LAMP") == 0) cmd_lamp(args, nargs);
+    else ack("ERR", "UNKNOWN", NULL);
+}
+
+/* 逐字节拼行,收到 \n 触发分发 */
+static void xcmd_feed(const uint8_t *data, int len)
+{
+    for (int i = 0; i < len; i++) {
+        uint8_t c = data[i];
+
+        if (c == '\n') {
+            if (line_len >= 2 && line_buf[0] == '#' && line_buf[1] == 'X') {
+                if (line_buf[line_len - 1] == '\r') line_len--;
+                xcmd_dispatch();
+            }
+            line_len = 0;
+        } else if (c == '\r') {
+            /* 忽略,由 \n 触发 */
+        } else if (c == 0) {
+            /* 忽略 RX 噪声字节(CH340 TX 空闲低电平时会产生 \x00 流) */
+        } else if (line_len < XCMD_LINE_MAX - 1) {
+            line_buf[line_len++] = c;
+        } else {
+            printf("[XCMD] line overflow, dropped\r\n");
+            line_len = 0;
+        }
+    }
+}
+
+/* ===== UART RX 接入(yloop 回调,同 CLI 模式) ===== */
+
+static void xcmd_uart_cb(int fd, void *param)
+{
+    char tmp[64];
+    int n;
+
+    /* 限次循环读:排空 FIFO 以拼接被拆包的命令(每次中断只带一部分),
+       最多 8 次(512B)防止 RX 噪声洪水让 yloop 卡死 */
+    for (int i = 0; i < 8; i++) {
+        n = aos_read(fd, tmp, sizeof(tmp));
+        if (n <= 0) break;
+        xcmd_feed((uint8_t *)tmp, n);
+    }
+}
+
+void xcmd_init(void)
+{
+    fd_console = aos_open("/dev/ttyS0", 0);
+    if (fd_console >= 0)
+        aos_poll_read_fd(fd_console, xcmd_uart_cb, NULL);
+    else
+        printf("[XCMD] open /dev/ttyS0 failed\r\n");
+}
+
+/* ===== 对外接口 ===== */
+
+void xcmd_send_event(const char *ev, const char *data)
+{
+    if (data && data[0])
+        printf("#XEV,%s,%s\r\n", ev, data);
+    else
+        printf("#XEV,%s\r\n", ev);
+}
+
+const char *xcmd_ip_str(void)
+{
+    uint32_t a = 0, gw = 0, mask = 0;
+
+    if (wifi_mgmr_sta_ip_get(&a, &gw, &mask) == 0 && a) {
+        snprintf(s_ip_buf, sizeof(s_ip_buf), "%u.%u.%u.%u",
+                 a & 0xff, (a >> 8) & 0xff, (a >> 16) & 0xff, (a >> 24) & 0xff);
+    } else {
+        strcpy(s_ip_buf, "-");
+    }
+    return s_ip_buf;
+}
