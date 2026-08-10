@@ -2,6 +2,8 @@
 
 # ⏰ WB2-clock
 
+<img src="images/clock-banner.svg" alt="WB2-clock" width="860">
+
 **Ai-WB2 桌面时钟 · Desktop Clock on Ai-WB2 (BL602)**
 
 RISC-V 240MHz · ST7789 **172×320** 全彩屏 · LVGL 8 · WiFi + SNTP 自动校时
