@@ -10,6 +10,10 @@
 #include "lvgl.h"
 #include <hosal_gpio.h>
 #include <hosal_timer.h>
+#include <bl602.h>
+#include <bl602_spi.h>
+#include <bl602_glb.h>
+#include <bl602_gpio.h>
 #include <aos/yloop.h>
 #include <aos/kernel.h>
 #include <lwip/tcpip.h>
@@ -43,12 +47,49 @@
 #define PIN_DC  4
 #define PIN_RST 17
 
-static hosal_gpio_dev_t scl,sda,cs,dc,rst;
-static inline void _clk(void){ hosal_gpio_output_set(&scl,1);hosal_gpio_output_set(&scl,0); }
-static inline void _bit(int b){ hosal_gpio_output_set(&sda,b);_clk(); }
-static void _spi(uint8_t d){ for(int i=7;i>=0;i--)_bit((d>>i)&1); }
-static void _cmd(uint8_t c){ hosal_gpio_output_set(&dc,0);hosal_gpio_output_set(&cs,0);_spi(c);hosal_gpio_output_set(&cs,1); }
-static void _dat(uint8_t d){ hosal_gpio_output_set(&dc,1);hosal_gpio_output_set(&cs,0);_spi(d);hosal_gpio_output_set(&cs,1); }
+static hosal_gpio_dev_t cs,dc,rst;
+
+/* 硬件 SPI0 轮询模式: SCL=GPIO3(SCLK) SDA=GPIO12(MOSI), CS/DC/RST 仍由 GPIO 软件控制。
+ * 注意: 不能走 hosal_spi_send —— 该路径中断驱动, 本芯片 ROM 构建下 SPI IRQ 不触发,
+ * 会永久死锁; 这里用 bl602_std 寄存器级轮询 API (与已验证的 Arduino SPI 库同方案)。 */
+static void spi_init(void)
+{
+    GLB_GPIO_Type pins[3];
+    SPI_CFG_Type spicfg;
+    SPI_FifoCfg_Type fifocfg;
+
+    pins[0] = GLB_GPIO_PIN_3;   /* SCK  */
+    pins[1] = GLB_GPIO_PIN_12;  /* MOSI */
+    pins[2] = GLB_GPIO_PIN_17;  /* MISO (不用; RST 只在开机复位一次) */
+    GLB_GPIO_Func_Init(GPIO_FUN_SPI, pins, 3);
+    GLB_Set_SPI_0_ACT_MOD_Sel(GLB_SPI_PAD_ACT_AS_MASTER);
+
+    GLB_AHB_Slave1_Reset(BL_AHB_SLAVE1_SPI);
+    SPI_SetClock(SPI_ID_0, 8000000);
+    SPI_SetDeglitchCount(SPI_ID_0, 0x2);
+
+    memset(&spicfg, 0, sizeof(spicfg));
+    spicfg.deglitchEnable   = DISABLE;
+    spicfg.continuousEnable = ENABLE;
+    spicfg.byteSequence     = SPI_BYTE_INVERSE_BYTE0_FIRST;
+    spicfg.bitSequence      = SPI_BIT_INVERSE_MSB_FIRST;
+    spicfg.frameSize        = SPI_FRAME_SIZE_32;
+    spicfg.clkPhaseInv      = SPI_CLK_PHASE_INVERSE_0;   /* MODE0: 与原 bit-bang 相位一致 */
+    spicfg.clkPolarity      = SPI_CLK_POLARITY_LOW;
+    SPI_Init(SPI_ID_0, &spicfg);
+    SPI_Disable(SPI_ID_0, SPI_WORK_MODE_MASTER);
+    SPI_IntMask(SPI_ID_0, SPI_INT_ALL, MASK);   /* 轮询模式: 屏蔽中断 */
+
+    fifocfg.txFifoThreshold = 1;
+    fifocfg.rxFifoThreshold = 1;
+    fifocfg.txFifoDmaEnable = DISABLE;
+    fifocfg.rxFifoDmaEnable = DISABLE;
+    SPI_FifoConfig(SPI_ID_0, &fifocfg);
+
+    SPI_Enable(SPI_ID_0, SPI_WORK_MODE_MASTER);
+}
+static void _cmd(uint8_t c){ hosal_gpio_output_set(&dc,0);hosal_gpio_output_set(&cs,0);SPI_Send_8bits(SPI_ID_0,&c,1,SPI_TIMEOUT_ENABLE);hosal_gpio_output_set(&cs,1); }
+static void _dat(uint8_t d){ hosal_gpio_output_set(&dc,1);hosal_gpio_output_set(&cs,0);SPI_Send_8bits(SPI_ID_0,&d,1,SPI_TIMEOUT_ENABLE);hosal_gpio_output_set(&cs,1); }
 static void _win(uint16_t x1,uint16_t y1,uint16_t x2,uint16_t y2){
     x1+=OX;x2+=OX;
     _cmd(0x2A);_dat(x1>>8);_dat(x1);_dat(x2>>8);_dat(x2);
@@ -58,10 +99,15 @@ static void _win(uint16_t x1,uint16_t y1,uint16_t x2,uint16_t y2){
 static void my_flush(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color){
     _win(area->x1,area->y1,area->x2,area->y2);
     hosal_gpio_output_set(&dc,1);hosal_gpio_output_set(&cs,0);
-    uint32_t n=(uint32_t)(area->x2-area->x1+1)*(area->y2-area->y1+1);
+    uint32_t w=(uint32_t)(area->x2-area->x1+1);
+    uint32_t h=(uint32_t)(area->y2-area->y1+1);
     uint8_t *p=(uint8_t*)color;
-    /* buffer 小端(SWAP=0), ST7789 要高字节在前: 先发 p[1] 再发 p[0] */
-    for(uint32_t i=0;i<n;i++){ _spi(p[1]);_spi(p[0]); p+=2; }
+    /* LVGL buffer 小端(SWAP=0), ST7789 要高字节在前: 逐行交换后整行 SPI 发送 */
+    static uint8_t line[W*2];
+    for(uint32_t y=0;y<h;y++){
+        for(uint32_t x=0;x<w;x++){ line[x*2]=p[1]; line[x*2+1]=p[0]; p+=2; }
+        SPI_Send_8bits(SPI_ID_0,line,w*2,SPI_TIMEOUT_ENABLE);
+    }
     hosal_gpio_output_set(&cs,1);
     lv_disp_flush_ready(drv);
 }
@@ -72,14 +118,13 @@ char g_time_str[32] = "Connecting...";
 
 static void lcd_init(void)
 {
-    scl.config=OUTPUT_PUSH_PULL;scl.port=PIN_SCL;hosal_gpio_init(&scl);
-    sda.config=OUTPUT_PUSH_PULL;sda.port=PIN_SDA;hosal_gpio_init(&sda);
     cs.config =OUTPUT_PUSH_PULL;cs.port =PIN_CS; hosal_gpio_init(&cs);
     dc.config =OUTPUT_PUSH_PULL;dc.port =PIN_DC; hosal_gpio_init(&dc);
     rst.config=OUTPUT_PUSH_PULL;rst.port=PIN_RST;hosal_gpio_init(&rst);
-    hosal_gpio_output_set(&cs,1);hosal_gpio_output_set(&dc,1);hosal_gpio_output_set(&scl,0);
+    hosal_gpio_output_set(&cs,1);hosal_gpio_output_set(&dc,1);
     hosal_gpio_output_set(&rst,0);vTaskDelay(50);
     hosal_gpio_output_set(&rst,1);vTaskDelay(150);
+    spi_init();                 /* RST 一次性复位已完成, GPIO3/12/17 复用为 SPI0 */
     _cmd(0x01);vTaskDelay(150);_cmd(0x11);vTaskDelay(120);
     _cmd(0x36);_dat(0x60);_cmd(0x3A);_dat(0x55);
     {uint8_t d[]={0x0C,0x0C,0x00,0x33,0x33};_cmd(0xB2);for(int i=0;i<5;i++)_dat(d[i]);}
@@ -92,7 +137,9 @@ static void lcd_init(void)
     _cmd(0x2A);_dat(0);_dat(0);_dat(0x01);_dat(0x3F);
     _cmd(0x2B);_dat(0);_dat(0);_dat(0x01);_dat(0x3F);
     _cmd(0x2C);hosal_gpio_output_set(&dc,1);hosal_gpio_output_set(&cs,0);
-    for(uint32_t i=0;i<320*320;i++){ _spi(0);_spi(0); }
+    static uint8_t zeros[1024];
+    for(uint32_t i=0;i<320*320*2;i+=sizeof(zeros))
+        SPI_Send_8bits(SPI_ID_0,zeros,sizeof(zeros),SPI_TIMEOUT_ENABLE);
     hosal_gpio_output_set(&cs,1);
 }
 
@@ -142,6 +189,91 @@ static void weather_task(void *pv)
  *   0=黄色呼吸 1/2=黄色常亮 3=绿色常亮 4=红色常亮
  * #XMON 控制开关, 关闭时恢复默认蓝
  */
+
+/* ---- 数字翻页动画: 每位数独立 label, 在透明裁剪容器内上下滚动; 背景框不动 ---- */
+typedef struct {
+    lv_obj_t *clip;   /* 裁剪容器: 一位数字宽 × 框高, 透明 */
+    lv_obj_t *lbl;    /* 数字 label */
+    int32_t   y0;     /* label 静止位置(容器内垂直居中) */
+    int32_t   lh;     /* 字高, 滚动距离 */
+    char      cur;    /* 当前数字 */
+    char      newch;  /* 翻页中的新数字 */
+} digit_t;
+
+static digit_t dh1,dh2,dm1,dm2,ds1,ds2;   /* 时十位/时个位/分十位/.../秒个位 */
+
+static void dig_out_cb(void *var, int32_t v){ lv_obj_set_y(var,v); }
+static void dig_in_cb (void *var, int32_t v){ lv_obj_set_y(var,v); }
+
+/* 排版: 个位起点固定在框中心, 十位起点 = 中心 - 十位宽度。
+ * 个位变化不影响任何 x, 只有十位变化时才重排 */
+static void relayout_all(void)
+{
+    lv_coord_t w;
+    w = lv_font_get_glyph_width(&lv_font_montserrat_48, dh1.cur, 0);
+    lv_obj_set_x(dh1.lbl, lv_obj_get_width(guider_ui.screen.Hours) / 2 - w);
+    lv_obj_set_x(dh2.lbl, lv_obj_get_width(guider_ui.screen.Hours) / 2);
+
+    w = lv_font_get_glyph_width(&lv_font_montserrat_48, dm1.cur, 0);
+    lv_obj_set_x(dm1.lbl, lv_obj_get_width(guider_ui.screen.seconds) / 2 - w);
+    lv_obj_set_x(dm2.lbl, lv_obj_get_width(guider_ui.screen.seconds) / 2);
+
+    w = lv_font_get_glyph_width(&lv_font_montserrat_48, ds1.cur, 0);
+    lv_obj_set_x(ds1.lbl, lv_obj_get_width(guider_ui.screen.minutes) / 2 - w);
+    lv_obj_set_x(ds2.lbl, lv_obj_get_width(guider_ui.screen.minutes) / 2);
+}
+
+static void dig_phase2(lv_anim_t *a)
+{
+    digit_t *d = (digit_t*)lv_anim_get_user_data(a);
+    char buf[2]; buf[0]=d->newch; buf[1]=0;
+    lv_label_set_text(d->lbl, buf);
+    relayout_all();                 /* 新数字宽度可能不同, 重新居中 */
+    lv_anim_t in;
+    lv_anim_init(&in);
+    lv_anim_set_var(&in, d->lbl);
+    lv_anim_set_exec_cb(&in, dig_in_cb);
+    lv_anim_set_values(&in, d->y0 + d->lh, d->y0);
+    lv_anim_set_time(&in, 140);
+    lv_anim_set_path_cb(&in, lv_anim_path_ease_out);
+    lv_anim_start(&in);
+}
+
+static void digit_update(digit_t *d, char ch)
+{
+    if(d->cur == ch) return;
+    d->newch = ch;
+    d->cur   = ch;              /* 先记录, 动画期间不重复触发 */
+    lv_anim_t out;
+    lv_anim_init(&out);
+    lv_anim_set_var(&out, d->lbl);
+    lv_anim_set_exec_cb(&out, dig_out_cb);
+    lv_anim_set_values(&out, d->y0, d->y0 - d->lh);
+    lv_anim_set_time(&out, 100);
+    lv_anim_set_path_cb(&out, lv_anim_path_ease_in);
+    lv_anim_set_ready_cb(&out, dig_phase2);
+    lv_anim_set_user_data(&out, d);
+    lv_anim_start(&out);
+}
+
+/* 在时间框上方叠一个数字位: idx 仅用于区分, 布局由 relayout_all 统一按实际宽度排 */
+static void digit_create(digit_t *d, lv_obj_t *ta, int idx)
+{
+    (void)idx;
+    d->clip = lv_obj_create(lv_obj_get_parent(ta));
+    lv_obj_remove_style_all(d->clip);
+    lv_obj_set_pos(d->clip, lv_obj_get_x(ta), lv_obj_get_y(ta));
+    lv_obj_set_size(d->clip, lv_obj_get_width(ta), lv_obj_get_height(ta));
+
+    d->lbl = lv_label_create(d->clip);
+    lv_obj_set_style_text_font(d->lbl, &lv_font_montserrat_48, 0);
+    lv_obj_set_style_text_color(d->lbl, lv_color_black(), 0);
+    lv_label_set_text(d->lbl, "0");
+    d->lh = lv_font_get_line_height(&lv_font_montserrat_48);
+    d->y0 = (lv_obj_get_height(ta) - d->lh) / 2;   /* 垂直居中 */
+    lv_obj_set_y(d->lbl, d->y0);
+    d->cur = '0';
+}
 
 static void mon_task(void *pv)
 {
@@ -299,6 +431,18 @@ void main(void)
     custom_init(&guider_ui);
     set_net_color(0xF44336);                /* 初始: 红(未连接) */
 
+    /* 时间数字改由叠层 digit 显示(翻页动画), 清掉 textarea 原文本, 背景框保留 */
+    lv_textarea_set_text(guider_ui.screen.Hours,"");
+    lv_textarea_set_text(guider_ui.screen.seconds,"");
+    lv_textarea_set_text(guider_ui.screen.minutes,"");
+    digit_create(&dh1, guider_ui.screen.Hours,   0);
+    digit_create(&dh2, guider_ui.screen.Hours,   1);
+    digit_create(&dm1, guider_ui.screen.seconds, 0);
+    digit_create(&dm2, guider_ui.screen.seconds, 1);
+    digit_create(&ds1, guider_ui.screen.minutes, 0);
+    digit_create(&ds2, guider_ui.screen.minutes, 1);
+    relayout_all();                 /* 初始按 "00" 排版 */
+
     printf("UI ok, heap=%lu\r\n",(unsigned long)xPortGetFreeHeapSize());
     printf("[MEM] Flash: ~791KB used / 2MB | RAM free heap: %lu B\r\n",
            (unsigned long)xPortGetFreeHeapSize());
@@ -308,6 +452,7 @@ void main(void)
     /* 串口命令协议 + flash 配置(此前 lcd_init 的延时已让 yloop 完成 vfs/easyflash 初始化) */
     cfg_load(&g_cfg);
     xcmd_init();
+
 
     /* WiFi + SNTP + Weather */
     tcpip_init(NULL,NULL);
@@ -327,9 +472,9 @@ void main(void)
             char h[3]={g_time_str[11],g_time_str[12],0};
             char m[3]={g_time_str[14],g_time_str[15],0};
             char s[3]={g_time_str[17],g_time_str[18],0};
-            lv_textarea_set_text(guider_ui.screen.Hours,   h);
-            lv_textarea_set_text(guider_ui.screen.seconds, m);
-            lv_textarea_set_text(guider_ui.screen.minutes, s);
+            digit_update(&dh1,h[0]); digit_update(&dh2,h[1]);
+            digit_update(&dm1,m[0]); digit_update(&dm2,m[1]);
+            digit_update(&ds1,s[0]); digit_update(&ds2,s[1]);
         }
         xSemaphoreGive(lvgl_mutex);
         fc++;
