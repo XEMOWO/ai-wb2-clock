@@ -51,9 +51,9 @@ fi
 next "选择串口"
 if [ -z "$PORT" ]; then
     # USB 转串口优先; 没有时再看 WSL 映射的 COM (ttyS*)
-    PORTS=($(ls /dev/ttyUSB* /dev/ttyACM* 2>/dev/null))
+    PORTS=($(ls /dev/ttyUSB* /dev/ttyACM* 2>/dev/null || true))
     if [ ${#PORTS[@]} -eq 0 ]; then
-        PORTS=($(ls /dev/ttyS* 2>/dev/null))
+        PORTS=($(ls /dev/ttyS* 2>/dev/null || true))
     fi
     if [ ${#PORTS[@]} -eq 0 ]; then
         echo "⚠ 没检测到任何串口。"
