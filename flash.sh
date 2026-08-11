@@ -113,6 +113,10 @@ echo "✔ 波特率: $BAUD"
 
 # ── 4: 烧录 ───────────────────────────────────────────────
 next "开始烧录"
+# 分区表以项目内为准, 覆盖 SDK 默认 (FW 单段合并, 支持 >864KB 固件)
+SDK="${BL60X_SDK_PATH:-/home/xemowo/Ai-Thinker-WB2}"
+cp Windows烧录/partition_cfg_2M.toml \
+   "$SDK/tools/flash_tool/chips/bl602/partition/partition_cfg_2M.toml"
 echo "提示: 如果卡住, 按住 BOOT 键再按一下 RST 重新进入下载模式"
 make flash SERIAL_PORT="$PORT" SERIAL_BAUDRATE="$BAUD"
 echo "✔ 烧录完成"

@@ -7,9 +7,14 @@
 typedef struct {
     char ssid[33];  /* wifi 栈硬限 32 字节 */
     char pwd[65];
-    char city[16];  /* 高德 adcode,如 440306 */
+    char city[16];  /* 城市: 高德 adcode(如 440306)或中文名, 和风走 geoapi 反查 */
     char pc_ip[16]; /* Claude Code 监控: PC 局域网 IP */
     uint8_t mon_on; /* Claude Code 监控开关 0/1 */
+    char wx_api[16];   /* 天气源: "amap"=高德 | "qweather"=和风 */
+    char amap_key[33]; /* 高德 Web服务 key */
+    char qw_key[33];   /* 和风 API Key (X-QW-Api-Key 头) */
+    char qw_cred[33];  /* 和风凭据ID (旧版认证用, 当前认证方式未使用) */
+    uint8_t clock_anim; /* 时钟数字样式: 1=滚动翻页动画 0=直接切换(无动画) */
 } cfg_t;
 
 /* 全局配置,由 cfg_store.c 定义,main.c / xcmd.c 共用 */

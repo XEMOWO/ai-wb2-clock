@@ -133,7 +133,9 @@ WB2-clock/
 └── WB2-clock/            # Source (dir name must match outer dir)
     ├── main.c            # Entry: LCD(software SPI) + LVGL + WiFi + SNTP
     ├── custom/           # ⚠ Hand-written code, never synced by GUI Guider
-    │   ├── custom.c/h    # Business logic (weather, widgets)
+    │   ├── custom.c/h    # Business logic (widgets, weather text/icon map)
+    │   ├── weather.c     # Weather task: Gaode (HTTP) / QWeather (HTTPS+gzip)
+    │   ├── gz.c/h        # Minimal gzip inflate (QWeather forces gzip)
     │   └── lv_font_cn.c  # Chinese font
     ├── generated/        # GUI Guider output (LVGL 9→8 converted)
     ├── assets/           # Fonts / images
@@ -147,9 +149,44 @@ WB2-clock/
 | WiFi SSID | `FAE@Seahi` | `DEFAULT_SSID` in `WB2-clock/xcmd/cfg_store.c`, or live via xcmd |
 | WiFi password | `fae12345678` | `DEFAULT_PWD` |
 | City (weather) | `440306` Shenzhen Bao'an | `DEFAULT_CITY` |
+| Weather provider | `amap` | `DEFAULT_WXAPI` in `cfg_store.c`, or `#XWXAPI` over UART |
 | UART (log/xcmd) | 115200 8N1 | hardware connection |
 
 > Config is stored in flash (easyflash) and survives reboot.
+
+### 🌦️ Weather API (dual source)
+
+Two providers, switchable live over UART (`#XWXAPI`); API keys are sent by the host over UART (`#XWXKEY`) and stored in flash:
+
+| Provider | Notes |
+|----------|-------|
+| `amap` (Gaode, default) | plain HTTP :80, city = adcode or Chinese name |
+| `qweather` (QWeather) | HTTPS + TLS (SDK mbedtls, no CA verify) + on-device gzip decode |
+
+QWeather first resolves the city to a LocationID via `geoapi` (adcode **or** Chinese name both work — existing city config needs no migration), then queries the `now` API (auth via `X-QW-Api-Key` header). Weather text and icons reuse the same mappings as Gaode — no UI changes needed.
+
+### ⌨️ Serial Protocol (xcmd)
+
+Lines start with `#X`; value fields are UTF-8 bytes hex-encoded (HEX); every command acks with `#XA,<OK|ERR>,<CMD>[,hex data]`:
+
+| Command | Meaning |
+|---------|---------|
+| `#XPING` | liveness check |
+| `#XVER` | firmware version |
+| `#XCFG,<hex ssid>,<hex pwd>,<hex city>` | set config (empty field = keep) |
+| `#XCITY,<hex city>` | change city, triggers instant weather refresh |
+| `#XSTA` | status → `#XST,<state>,<ssid>,<ip>,<rssi>,<time>,<city>,<wxapi>` |
+| `#XMON,<0\|1>` | Claude Code status-light monitor toggle |
+| `#XLAMP,<0-4>` | Claude Code status light |
+| `#XWXAPI,<hex "amap"\|"qweather">` | switch weather provider |
+| `#XWXKEY,<hex provider>,<hex key>[,<hex cred>]` | set API key (qweather: key + optional legacy credential id) |
+
+Example — switch to QWeather and set the API key:
+
+```
+#XWXAPI,716d656174686572
+#XWXKEY,7177656174686572,3631363232643131626666633437366161313062333665303863306630663461
+```
 
 ### 🧑‍💻 For Developers
 
@@ -287,7 +324,9 @@ WB2-clock/
 └── WB2-clock/            # 源码（目录名必须与外层同名）
     ├── main.c            # 入口: LCD(软件SPI) + LVGL + WiFi + SNTP
     ├── custom/           # ⚠ 手写代码，不随 GUI Guider 同步
-    │   ├── custom.c/h    # 业务逻辑（天气、控件定制）
+    │   ├── custom.c/h    # 业务逻辑（控件定制、天气文字/图标映射）
+    │   ├── weather.c     # 天气任务：高德(HTTP) / 和风(HTTPS+gzip)
+    │   ├── gz.c/h        # 极简 gzip 解压（和风强制 gzip）
     │   └── lv_font_cn.c  # 中文字库
     ├── generated/        # GUI Guider 生成（LVGL 9→8 已转换）
     ├── assets/           # 字体/图片
@@ -301,9 +340,44 @@ WB2-clock/
 | WiFi SSID | `FAE@Seahi` | `WB2-clock/xcmd/cfg_store.c` 的 `DEFAULT_SSID`，或串口 xcmd 在线改 |
 | WiFi 密码 | `fae12345678` | `DEFAULT_PWD` |
 | 城市（天气） | `440306` 深圳宝安 | `DEFAULT_CITY` |
+| 天气源 | `amap` | `cfg_store.c` 的 `DEFAULT_WXAPI`，或串口 `#XWXAPI` 在线切 |
 | 串口（日志/xcmd） | 115200 8N1 | 硬件连接 |
 
 > 配置存 flash（easyflash），在线改完重启不丢。
+
+### 🌦️ 天气 API（双源）
+
+两个天气源，串口 `#XWXAPI` 在线切换；API Key 由串口 `#XWXKEY` 下发并存入 flash：
+
+| 天气源 | 说明 |
+|--------|------|
+| `amap`（高德，默认） | 明文 HTTP :80，城市=adcode 或中文名 |
+| `qweather`（和风） | HTTPS + TLS（SDK mbedtls，不校验证书）+ 板端 gzip 解压 |
+
+和风先用 `geoapi` 把城市反查成 LocationID（adcode **和**中文名都支持——现有城市配置无需迁移），再查 `now` 实时接口（认证走 `X-QW-Api-Key` 请求头）。天气文字和图标复用高德的映射，UI 无需改动。
+
+### ⌨️ 串口协议（xcmd）
+
+行以 `#X` 开头；值字段为 UTF-8 字节的 hex；每条命令回 `#XA,<OK|ERR>,<CMD>[,hex data]`：
+
+| 命令 | 含义 |
+|------|------|
+| `#XPING` | 存活检测 |
+| `#XVER` | 固件版本 |
+| `#XCFG,<hex ssid>,<hex pwd>,<hex city>` | 写配置（字段留空=不改） |
+| `#XCITY,<hex city>` | 改城市，触发天气立即重查 |
+| `#XSTA` | 状态 → `#XST,<state>,<ssid>,<ip>,<rssi>,<time>,<city>,<wxapi>` |
+| `#XMON,<0\|1>` | Claude Code 状态灯监控开关 |
+| `#XLAMP,<0-4>` | Claude Code 状态灯 |
+| `#XWXAPI,<hex "amap"\|"qweather">` | 切换天气源 |
+| `#XWXKEY,<hex provider>,<hex key>[,<hex cred>]` | 下发 API Key（和风：key + 可选旧版凭据ID） |
+
+示例——切到和风并下发 Key：
+
+```
+#XWXAPI,716d656174686572
+#XWXKEY,7177656174686572,3631363232643131626666633437366161313062333665303863306630663461
+```
 
 ### 🧑‍💻 开发者注意事项
 

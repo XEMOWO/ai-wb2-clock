@@ -34,4 +34,8 @@ INCLUDE_COMPONENTS += $(COMPONENTS_LVGL)
 INCLUDE_COMPONENTS += cjson
 INCLUDE_COMPONENTS += $(PROJECT_NAME)
 
+# mbedtls 每个 SSL 连接默认 in/out 各 16KB(共 32KB), aos 堆只剩 ~22.7KB 时
+# mbedtls_ssl_setup 分配失败 -> 和风 HTTPS 失败。缩到 8KB/方向, 见 mbedtls_user_config.h
+EXTRA_CFLAGS += -D MBEDTLS_USER_CONFIG_FILE=\"mbedtls_user_config.h\"
+
 include $(BL60X_SDK_PATH)/make_scripts_riscv/project.mk

@@ -17,23 +17,15 @@
 #include <aos/yloop.h>
 #include <aos/kernel.h>
 #include <lwip/tcpip.h>
-#include <lwip/sockets.h>
-#include <lwip/netdb.h>
 #include <wifi_mgmr_ext.h>
 #include <hal_wifi.h>
 #include <sntp.h>
 #include <utils_time.h>
-#include "mbedtls/ssl.h"
-#include "mbedtls/net_sockets.h"
-#include "mbedtls/entropy.h"
-#include "mbedtls/ctr_drbg.h"
-#include "mbedtls/error.h"
-#include "cJSON.h"
 
 #include "gui_guider.h"
 #include "gg_utils.h"
 #include "custom.h"
-#include "wx_icons.h"
+#include "wx_icons.h"   /* TEST 字体 */
 #include "xcmd.h"
 #include "cfg_store.h"
 
@@ -113,7 +105,7 @@ static void my_flush(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *colo
 }
 static void tick_cb(void *arg){ lv_tick_inc(1); }
 gg_ui_t guider_ui;
-static SemaphoreHandle_t lvgl_mutex;
+SemaphoreHandle_t lvgl_mutex;   /* weather.c 共享 */
 char g_time_str[32] = "Connecting...";
 
 static void lcd_init(void)
@@ -144,45 +136,7 @@ static void lcd_init(void)
 }
 
 
-/* ===== 高德天气 HTTP ===== */
-static void weather_task(void *pv)
-{
-    vTaskDelay(pdMS_TO_TICKS(3000));
-    while(1){
-        if(g_cfg_dirty) g_cfg_dirty = 0;   /* 城市被串口改过,立即重查 */
-        struct sockaddr_in a={.sin_family=AF_INET,.sin_port=htons(80)};
-        struct hostent *h=gethostbyname("restapi.amap.com");
-        if(!h){vTaskDelay(pdMS_TO_TICKS(30000));continue;}
-        memcpy(&a.sin_addr,h->h_addr,h->h_length);
-        int s=socket(AF_INET,SOCK_STREAM,0);
-        if(s<0){vTaskDelay(pdMS_TO_TICKS(30000));continue;}
-        if(connect(s,(struct sockaddr*)&a,sizeof(a))<0){close(s);vTaskDelay(pdMS_TO_TICKS(30000));continue;}
-        char req[256];
-        snprintf(req,sizeof(req),
-            "GET /v3/weather/weatherInfo?city=%s&key=c01d70381da92dee9c4f16320555d685 HTTP/1.1\r\nHost: restapi.amap.com\r\nConnection: close\r\n\r\n",
-            g_cfg.city);
-        write(s,req,strlen(req));
-        char b[2048]={0}; int t=0;
-        while(t<(int)sizeof(b)-1){int r=read(s,b+t,sizeof(b)-1-t);if(r<=0)break;t+=r;}
-        close(s);
-        char *j=strstr(b,"\r\n\r\n"); if(!j)continue; j+=4;
-        cJSON *root=cJSON_Parse(j); if(!root)continue;
-        cJSON *lives=cJSON_GetObjectItem(root,"lives");
-        if(lives){cJSON *it=cJSON_GetArrayItem(lives,0); if(it){
-            cJSON *w=cJSON_GetObjectItem(it,"weather");
-            cJSON *temp=cJSON_GetObjectItem(it,"temperature");
-            cJSON *humi=cJSON_GetObjectItem(it,"humidity");
-            xSemaphoreTake(lvgl_mutex, portMAX_DELAY);
-            lv_textarea_set_text(guider_ui.screen.textarea_5,wx_full_name(w?w->valuestring:"?"));
-            lv_img_set_src(guider_ui.screen.image_1,wx_get_icon(w?w->valuestring:"?"));
-            if(temp) lv_textarea_set_text(guider_ui.screen.wendu, temp->valuestring);
-            if(humi) lv_textarea_set_text(guider_ui.screen.shidu, humi->valuestring);
-            xSemaphoreGive(lvgl_mutex);
-        }}
-        cJSON_Delete(root);
-        vTaskDelay(pdMS_TO_TICKS(60000));
-    }
-}
+/* ===== 天气轮询(双源: 高德/和风) 见 custom/weather.c ===== */
 
 /* ===== Claude Code 状态灯 =====
  * 状态由串口 #XLAMP 命令推送(EXE 端读取状态文件后下发):
@@ -242,8 +196,14 @@ static void dig_phase2(lv_anim_t *a)
 static void digit_update(digit_t *d, char ch)
 {
     if(d->cur == ch) return;
-    d->newch = ch;
     d->cur   = ch;              /* 先记录, 动画期间不重复触发 */
+    if (!g_cfg.clock_anim) {    /* 直接切换模式: 换字+重排, 无滚动动画 */
+        char buf[2]; buf[0]=ch; buf[1]=0;
+        lv_label_set_text(d->lbl, buf);
+        relayout_all();
+        return;
+    }
+    d->newch = ch;
     lv_anim_t out;
     lv_anim_init(&out);
     lv_anim_set_var(&out, d->lbl);
@@ -385,8 +345,9 @@ static void wifi_cb(input_event_t *ev,void *pv){
             set_net_color(0x4CAF50);                /* 绿: 已连接 */
             if(!svc_started){
                 svc_started=1;
-                xTaskCreate(sntp_task,"sntp",1024*4,NULL,15,NULL);
-                xTaskCreate(weather_task,"wx",1024*4,NULL,5,NULL);
+                xTaskCreate(sntp_task,"sntp",1024*2,NULL,15,NULL);
+                if (xTaskCreate(weather_task,"wx",1024*3,NULL,5,NULL) != pdPASS)
+                    printf("[WX] task create fail\r\n"); /* mbedtls 上下文在堆上, 3KB 栈够 */
             }
             break;
         case CODE_WIFI_ON_DISCONNECT:
@@ -456,7 +417,7 @@ void main(void)
 
     /* WiFi + SNTP + Weather */
     tcpip_init(NULL,NULL);
-    xTaskCreate(mon_task,"mon",1024*4,NULL,5,NULL);
+    xTaskCreate(mon_task,"mon",1024*2,NULL,5,NULL);
     xTaskCreate(wifi_entry,"wifi",1024*3,NULL,15,NULL);
 
     uint32_t lt=0,fc=0;

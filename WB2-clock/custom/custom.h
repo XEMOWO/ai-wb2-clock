@@ -20,8 +20,15 @@ void custom_init(gg_ui_t *ui);
 void custom_set_wendu(gg_ui_t *ui, const char *value);
 void custom_set_shidu(gg_ui_t *ui, const char *value);
 
+/** 天气轮询任务(双源: 高德 HTTP / 和风 HTTPS+gzip), 见 weather.c */
+void weather_task(void *pv);
+
 /** Map short weather name to full name (阴→阴天, 晴→晴天, etc.) */
 const char *wx_full_name(const char *short_name);
+
+/** 城市名 → 高德 adcode 候选列表("名称:代码;..."), 见 weather.c.
+ * 返回静态缓冲指针, *n=候选数(≤maxn); 查询失败返回 NULL。 */
+const char *wx_city_search(const char *name, int *n, int maxn);
 
 #ifdef __cplusplus
 }
