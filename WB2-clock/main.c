@@ -28,6 +28,7 @@
 #include "wx_icons.h"   /* TEST 字体 */
 #include "xcmd.h"
 #include "cfg_store.h"
+#include "img_upload.h" /* 壁纸层(img_wall_attach/show) */
 
 #define W  320
 #define H  220
@@ -57,7 +58,9 @@ static void spi_init(void)
     GLB_Set_SPI_0_ACT_MOD_Sel(GLB_SPI_PAD_ACT_AS_MASTER);
 
     GLB_AHB_Slave1_Reset(BL_AHB_SLAVE1_SPI);
-    SPI_SetClock(SPI_ID_0, 8000000);
+    /* 8MHz → 40MHz: 全屏 121600B 刷新从 ~121ms 降到 ~24ms(5 倍),
+     * 动画/时钟翻页都更丝滑; ST7789 标称 62MHz+, 40MHz 余量充足 */
+    SPI_SetClock(SPI_ID_0, 40000000);
     SPI_SetDeglitchCount(SPI_ID_0, 0x2);
 
     memset(&spicfg, 0, sizeof(spicfg));
@@ -106,6 +109,7 @@ static void my_flush(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *colo
 static void tick_cb(void *arg){ lv_tick_inc(1); }
 gg_ui_t guider_ui;
 SemaphoreHandle_t lvgl_mutex;   /* weather.c 共享 */
+int g_wall_vis = 0;             /* 图播放: 当前是否只显示壁纸(xcmd 上传完成时置 1) */
 char g_time_str[32] = "Connecting...";
 
 static void lcd_init(void)
@@ -357,6 +361,22 @@ static void wifi_cb(input_event_t *ev,void *pv){
         default: break;
     }
 }
+/* 时钟屏背景应用(开机 cfg_load 后调用; #XBG 串口命令也会调用):
+ * guider screen 创建时未设背景(默认白), 且换屏后 lv_scr_act 的黑底已失效,
+ * 背景色必须直接设置在 screen 自身。样式: 0=纯色(c1) 1=水平渐变 2=垂直渐变 */
+void bg_apply(void)
+{
+    lv_obj_set_style_bg_color(guider_ui.screen.screen, lv_color_hex(g_cfg.bg_c1), 0);
+    lv_obj_set_style_bg_opa(guider_ui.screen.screen, LV_OPA_COVER, 0);
+    if (g_cfg.bg_dir == 0) {
+        lv_obj_set_style_bg_grad_dir(guider_ui.screen.screen, LV_GRAD_DIR_NONE, 0);
+    } else {
+        lv_obj_set_style_bg_grad_dir(guider_ui.screen.screen,
+                                     g_cfg.bg_dir == 1 ? LV_GRAD_DIR_HOR : LV_GRAD_DIR_VER, 0);
+        lv_obj_set_style_bg_grad_color(guider_ui.screen.screen, lv_color_hex(g_cfg.bg_c2), 0);
+    }
+}
+
 static void wifi_entry(void *pv){
     aos_register_event_filter(EV_WIFI,wifi_cb,NULL);
     hal_wifi_start_firmware_task();
@@ -372,6 +392,7 @@ void main(void)
 
     lcd_init();
     printf("LCD ok, heap=%lu\r\n",(unsigned long)xPortGetFreeHeapSize());
+    printf("CPU clock=%uMHz\r\n", (unsigned)(BL_RD_WORD(0x4000F108) / 1000000));
 
     lv_init();
     static lv_disp_draw_buf_t dbuf;
@@ -412,7 +433,14 @@ void main(void)
 
     /* 串口命令协议 + flash 配置(此前 lcd_init 的延时已让 yloop 完成 vfs/easyflash 初始化) */
     cfg_load(&g_cfg);
+    bg_apply();                     /* 时钟屏背景: 默认淡蓝→淡紫垂直渐变, 可 #XBG 修改 */
     xcmd_init();
+
+    /* 壁纸层(全屏最底层): 串口上传的图片; 开机默认显示时钟,
+     * 壁纸由图播放轮播(#XWALL 开启)切换; 已上传过图则开机先绑定 XIP
+     * 图源(否则 img_wall_set_vis 显示的是无图源的空对象) */
+    img_wall_attach(lv_scr_act());
+    if (g_cfg.wall_valid) img_wall_bind();
 
 
     /* WiFi + SNTP + Weather */
@@ -421,14 +449,33 @@ void main(void)
     xTaskCreate(wifi_entry,"wifi",1024*3,NULL,15,NULL);
 
     uint32_t lt=0,fc=0;
+    uint32_t wall_lt=0;
     while(1){
         vTaskDelay(pdMS_TO_TICKS(5));
         xSemaphoreTake(lvgl_mutex, portMAX_DELAY);
         lv_timer_handler();
 
-        /* 更新时/分/秒 */
+        /* 图播放: 时钟显示 wall_clock_sec 秒 ↔ 壁纸显示 wall_sec 秒, 各自独立 */
+        if (g_cfg.wall_mode && g_cfg.wall_valid) {
+            uint32_t t = lv_tick_get();
+            if (wall_lt == 0) wall_lt = t;
+            uint32_t dur = g_wall_vis ? (uint32_t)g_cfg.wall_sec
+                                      : (uint32_t)g_cfg.wall_clock_sec;
+            if (t - wall_lt >= dur * 1000) {
+                wall_lt = t;
+                g_wall_vis = !g_wall_vis;
+                img_wall_set_vis(g_wall_vis);
+            }
+        } else if (g_wall_vis) {     /* 关闭/无壁纸: 恢复时钟 UI */
+            g_wall_vis = 0;
+            wall_lt = 0;
+            img_wall_set_vis(0);
+        }
+
+        /* 更新时/分/秒(过渡动画进行中跳过: 避免翻页 lv_anim 与滑动叠加拖慢帧率,
+         * 且隐藏中的对象被翻页动画移动, 淡入时可能停在中间态) */
         static char prev[32];
-        if(strcmp(g_time_str,prev)){
+        if(strcmp(g_time_str,prev) && !img_wall_anim_busy()){
             strcpy(prev,g_time_str);
             char h[3]={g_time_str[11],g_time_str[12],0};
             char m[3]={g_time_str[14],g_time_str[15],0};

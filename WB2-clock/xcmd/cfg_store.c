@@ -3,6 +3,7 @@
  *        注意: easyflash_init() 已由 SDK 在 aos_loop_proc 自动调用,无需应用初始化
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <easyflash.h>
 #include "cfg_store.h"
@@ -17,6 +18,14 @@
 #define K_QWKEY "w_qwkey"
 #define K_QWCRED "w_qwcred"
 #define K_CLK    "w_clk"
+#define K_WALL   "w_wall"
+#define K_WMODE  "w_wmode"
+#define K_WSEC   "w_wsec"
+#define K_WCLK   "w_wclk"
+#define K_WANIM  "w_wanim"
+#define K_BGC1   "w_bgc1"
+#define K_BGC2   "w_bgc2"
+#define K_BGDIR  "w_bgdir"
 
 #define DEFAULT_SSID "FAE@Seahi"
 #define DEFAULT_PWD  "fae12345678"
@@ -26,6 +35,13 @@
 #define DEFAULT_QWKEY  "61622d11bffc476aa10b36e08c0f0f4a"
 #define DEFAULT_QWCRED "HE2301271524131032"
 #define DEFAULT_CLOCK_ANIM 1   /* 默认滚动翻页 */
+#define DEFAULT_WALL_MODE 0    /* 图播放默认关 */
+#define DEFAULT_WALL_SEC  5    /* 壁纸默认显示 5 秒 */
+#define DEFAULT_WALL_CLOCK_SEC 5  /* 时钟默认显示 5 秒 */
+#define DEFAULT_WALL_ANIM 0    /* 过渡动画默认无(直接切换) */
+#define DEFAULT_BG_C1 0xCDE6F8 /* 背景渐变起色: 淡蓝 */
+#define DEFAULT_BG_C2 0xE9DCF6 /* 背景渐变止色: 淡紫 */
+#define DEFAULT_BG_DIR 2       /* 背景样式默认: 垂直渐变 */
 
 cfg_t g_cfg;
 volatile uint8_t g_cfg_dirty = 0;
@@ -41,6 +57,13 @@ void cfg_load_default(cfg_t *c)
     strcpy(c->qw_key,   DEFAULT_QWKEY);
     strcpy(c->qw_cred,  DEFAULT_QWCRED);
     c->clock_anim = DEFAULT_CLOCK_ANIM;
+    c->wall_mode = DEFAULT_WALL_MODE;
+    c->wall_sec  = DEFAULT_WALL_SEC;
+    c->wall_clock_sec = DEFAULT_WALL_CLOCK_SEC;
+    c->wall_anim = DEFAULT_WALL_ANIM;
+    c->bg_c1 = DEFAULT_BG_C1;
+    c->bg_c2 = DEFAULT_BG_C2;
+    c->bg_dir = DEFAULT_BG_DIR;
 }
 
 int cfg_load(cfg_t *c)
@@ -68,6 +91,30 @@ int cfg_load(cfg_t *c)
         snprintf(c->qw_cred, sizeof(c->qw_cred), "%s", v);
     if ((v = ef_get_env(K_CLK)) != NULL)
         c->clock_anim = (v[0] == '1') ? 1 : 0;
+    if ((v = ef_get_env(K_WALL)) != NULL)
+        c->wall_valid = (v[0] == '1') ? 1 : 0;
+    if ((v = ef_get_env(K_WMODE)) != NULL)
+        c->wall_mode = (v[0] == '1') ? 1 : 0;
+    if ((v = ef_get_env(K_WSEC)) != NULL)
+        c->wall_sec = (uint8_t)strtol(v, NULL, 10);
+    if ((v = ef_get_env(K_WCLK)) != NULL)
+        c->wall_clock_sec = (uint8_t)strtol(v, NULL, 10);
+    if ((v = ef_get_env(K_BGC1)) != NULL) {
+        uint32_t uv = (uint32_t)strtoul(v, NULL, 16);
+        if (uv <= 0xFFFFFF) c->bg_c1 = uv;
+    }
+    if ((v = ef_get_env(K_BGC2)) != NULL) {
+        uint32_t uv = (uint32_t)strtoul(v, NULL, 16);
+        if (uv <= 0xFFFFFF) c->bg_c2 = uv;
+    }
+    if ((v = ef_get_env(K_BGDIR)) != NULL) {
+        int d = (int)strtol(v, NULL, 10);
+        if (d >= 0 && d <= 2) c->bg_dir = (uint8_t)d;
+    }
+    if ((v = ef_get_env(K_WANIM)) != NULL) {
+        int a = (int)strtol(v, NULL, 10);
+        if (a >= 0 && a <= 6) c->wall_anim = (uint8_t)a;
+    }
     return 0;
 }
 
@@ -75,6 +122,20 @@ int cfg_save(const cfg_t *c)
 {
     char mon[2] = {c->mon_on ? '1' : '0', 0};
     char clk[2] = {c->clock_anim ? '1' : '0', 0};
+    char wall[2] = {c->wall_valid ? '1' : '0', 0};
+    char wmode[2] = {c->wall_mode ? '1' : '0', 0};
+    char wsec[4];
+    char wclk[4];
+    char wanim[4];
+    char bgc1[9];
+    char bgc2[9];
+    char bgdir[2];
+    snprintf(wsec, sizeof(wsec), "%u", c->wall_sec);
+    snprintf(wclk, sizeof(wclk), "%u", c->wall_clock_sec);
+    snprintf(wanim, sizeof(wanim), "%u", c->wall_anim);
+    snprintf(bgc1, sizeof(bgc1), "%06x", (unsigned int)c->bg_c1);
+    snprintf(bgc2, sizeof(bgc2), "%06x", (unsigned int)c->bg_c2);
+    snprintf(bgdir, sizeof(bgdir), "%u", c->bg_dir);
 
     if (ef_set_and_save_env(K_SSID, c->ssid) != EF_NO_ERR) return -1;
     if (ef_set_and_save_env(K_PWD,  c->pwd)  != EF_NO_ERR) return -1;
@@ -86,5 +147,13 @@ int cfg_save(const cfg_t *c)
     if (ef_set_and_save_env(K_QWKEY, c->qw_key) != EF_NO_ERR) return -1;
     if (ef_set_and_save_env(K_QWCRED, c->qw_cred) != EF_NO_ERR) return -1;
     if (ef_set_and_save_env(K_CLK,  clk)  != EF_NO_ERR) return -1;
+    if (ef_set_and_save_env(K_WALL, wall) != EF_NO_ERR) return -1;
+    if (ef_set_and_save_env(K_WMODE, wmode) != EF_NO_ERR) return -1;
+    if (ef_set_and_save_env(K_WSEC, wsec) != EF_NO_ERR) return -1;
+    if (ef_set_and_save_env(K_WCLK, wclk) != EF_NO_ERR) return -1;
+    if (ef_set_and_save_env(K_WANIM, wanim) != EF_NO_ERR) return -1;
+    if (ef_set_and_save_env(K_BGC1, bgc1) != EF_NO_ERR) return -1;
+    if (ef_set_and_save_env(K_BGC2, bgc2) != EF_NO_ERR) return -1;
+    if (ef_set_and_save_env(K_BGDIR, bgdir) != EF_NO_ERR) return -1;
     return 0;
 }

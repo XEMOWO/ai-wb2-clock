@@ -13,15 +13,21 @@
 #include <vfs.h>
 #include <FreeRTOS.h>
 #include <task.h>
+#include <semphr.h>
 #include <wifi_mgmr_ext.h>
 #include <sntp.h>
 #include <utils_time.h>
 #include "xcmd.h"
 #include "cfg_store.h"
 #include "custom.h"     /* wx_city_search */
+#include "img_upload.h" /* 图片上传 → media 分区 */
 
-#define XCMD_LINE_MAX 512
+#define XCMD_LINE_MAX 2048   /* 图片块 ≤1000B(hex 2000 字符 + 帧头), 行缓冲需容纳 */
 #define FW_VER "WB2-clock 1.0"
+
+extern SemaphoreHandle_t lvgl_mutex;   /* main.c 定义 */
+extern int g_wall_vis;                 /* main.c 定义: 壁纸模式标志 */
+extern void bg_apply(void);            /* main.c 定义: 应用时钟屏背景样式 */
 
 static int fd_console = -1;
 static uint8_t line_buf[XCMD_LINE_MAX];
@@ -284,6 +290,152 @@ static void cmd_clock(char **args, int nargs)
     ack("OK", "CLOCK", h);
 }
 
+/* #XIMGSTART,<hex(总字节数)> — 开始上传壁纸: 打开 media 分区并整区擦除 */
+static void cmd_imgstart(char **args, int nargs)
+{
+    char buf[8];
+    uint32_t total = 0;
+    int n;
+
+    if (nargs < 2) { ack_err("IMGSTART", "no args"); return; }
+    n = hex_decode(args[1], buf, 4);          /* 最多 4 字节 = 32 位 */
+    if (n == 0) { ack_err("IMGSTART", "bad total"); return; }
+    for (int i = 0; i < n; i++)
+        total = (total << 8) | (uint8_t)buf[i];
+    n = img_upload_start(total);
+    if (n != 0) { ack_err("IMGSTART", n == -2 ? "too big" : "mtd fail"); return; }
+    img_wall_hide();        /* 擦除期间不再读旧图(XIP 会返回乱数据) */
+    ack("OK", "IMGSTART", NULL);
+}
+
+/* #XIMG,<hex(seq)>,<hex(len)>,<hex(data)>,<hex(xor 校验和)> — 一块数据(len≤1000B)
+ * XOR 校验: 2M 下丢字节致 hex 奇偶错位时, 解码长度可能恰好匹配但内容错误,
+ * 无校验会静默写入损坏数据(工具端无法察觉); 校验失败回 ERR 触发重发 */
+static void cmd_img(char **args, int nargs)
+{
+    static char data[1024];       /* 栈只有 1KB, 数据缓冲放静态区 */
+    uint16_t seq, len;
+    uint8_t chk = 0;
+    int n;
+
+    if (nargs < 5) { ack_err("IMG", "no args"); return; }
+    n = hex_decode(args[1], (char *)&seq, 2);
+    if (n != 2) { ack_err("IMG", "bad seq"); return; }
+    n = hex_decode(args[2], (char *)&len, 2);
+    if (n != 2 || len == 0 || len > 1000) { ack_err("IMG", "bad len"); return; }
+    n = hex_decode(args[3], data, 1000);
+    if (n != len) { ack_err("IMG", "bad hex"); return; }
+    n = hex_decode(args[4], (char *)&chk, 1);
+    if (n != 1) { ack_err("IMG", "bad chk"); return; }
+    for (int i = 0; i < len; i++) chk ^= (uint8_t)data[i];
+    if (chk != 0) { ack_err("IMG", "chk fail"); return; }
+    n = img_upload_chunk(seq, len, (const uint8_t *)data);
+    if (n != 0) { ack_err("IMG", n == -2 ? "over total" : "write fail"); return; }
+    ack("OK", "IMG", NULL);
+}
+
+/* #XIMGEND — 结束上传: 校验总量, 关闭分区并切换显示壁纸 */
+static void cmd_imgend(char **args, int nargs)
+{
+    if (img_upload_finish() != 0) {
+        unsigned int rv = 0, tt = 0;
+        char m[48];
+        img_upload_stats(&rv, &tt);
+        snprintf(m, sizeof(m), "recv %u/%u", rv, tt);
+        ack_err("IMGEND", m);           /* 工具端会解码显示, 便于定位缺块/未开始 */
+        return;
+    }
+    g_cfg.wall_valid = 1;         /* 壁纸已入库 */
+    g_cfg.wall_mode = 1;          /* 自动开启图播放: 否则主循环 wall_mode=0 分支会立刻隐藏壁纸 */
+    cfg_save(&g_cfg);
+    /* 上传后的新图必须重新绑定 XIP 图源(img_wall_show 内部取锁):
+     * 不绑定的话壁纸对象还是旧图源/空图源, 显示出来就是没有图片 */
+    g_wall_vis = 1;               /* 通知主循环: 当前处于壁纸模式 */
+    img_wall_show();              /* 绑定图源 + 隐藏时钟 UI + 直显壁纸 */
+    ack("OK", "IMGEND", NULL);
+}
+
+/* 图播放: #XWALL,<hex(mode 0|1)>,<hex(壁纸秒数 1-60)>[,<hex(动画 0-6)>][,<hex(时钟秒数 1-60)>]
+ * 可选参数不传 = 保持原设置, 向后兼容: 动画 0=无 1=淡入 2=左滑
+ * 3=右滑 4=上滑 5=缩放淡入 6=随机; 时钟秒数 = 时钟页面显示时长 */
+static void cmd_wall(char **args, int nargs)
+{
+    char m[2] = {0}, s[4] = {0};
+    uint8_t sec = 0;
+    int mn, sn;
+    char h[8];
+
+    if (nargs < 3) { ack_err("WALL", "no args"); return; }
+    mn = hex_decode(args[1], m, 1);
+    if (mn == 0 || (m[0] != '0' && m[0] != '1')) {
+        ack_err("WALL", "bad mode (0|1)"); return;
+    }
+    sn = hex_decode(args[2], s, sizeof(s) - 1);
+    sec = (uint8_t)strtol(s, NULL, 10);
+    if (sn == 0 || sec < 1 || sec > 60) {
+        ack_err("WALL", "bad sec (1-60)"); return;
+    }
+    g_cfg.wall_mode = m[0] - '0';
+    g_cfg.wall_sec = sec;
+    if (nargs >= 4) {
+        char an[4] = {0};
+        int anv;
+        if (hex_decode(args[3], an, sizeof(an) - 1) == 0) {
+            ack_err("WALL", "bad anim"); return;
+        }
+        anv = (int)strtol(an, NULL, 10);
+        if (anv < 0 || anv > 6) {
+            ack_err("WALL", "bad anim (0-6)"); return;
+        }
+        g_cfg.wall_anim = (uint8_t)anv;
+    }
+    if (nargs >= 5) {
+        char cs[4] = {0};
+        int csv;
+        if (hex_decode(args[4], cs, sizeof(cs) - 1) == 0) {
+            ack_err("WALL", "bad clock sec"); return;
+        }
+        csv = (int)strtol(cs, NULL, 10);
+        if (csv < 1 || csv > 60) {
+            ack_err("WALL", "bad clock sec (1-60)"); return;
+        }
+        g_cfg.wall_clock_sec = (uint8_t)csv;
+    }
+    if (cfg_save(&g_cfg) != 0) { ack_err("WALL", "ef save fail"); return; }
+    hex_encode(m, h);
+    ack("OK", "WALL", h);
+}
+
+/* 时钟屏背景: #XBG,<hex(0xRRGGBB 起色)>,<hex(0xRRGGBB 止色)>,<hex(样式)>
+ * 样式: 0=纯色(用起色) 1=水平渐变 2=垂直渐变; 保存并立即应用 */
+static void cmd_bg(char **args, int nargs)
+{
+    char h1[8] = {0}, h2[8] = {0}, d[2] = {0};
+    uint32_t c1, c2;
+    int dir;
+
+    if (nargs < 4) { ack_err("BG", "no args"); return; }
+    if (hex_decode(args[1], h1, sizeof(h1) - 1) == 0 ||
+        hex_decode(args[2], h2, sizeof(h2) - 1) == 0 ||
+        hex_decode(args[3], d, sizeof(d) - 1) == 0) {
+        ack_err("BG", "bad hex"); return;
+    }
+    c1 = (uint32_t)strtoul(h1, NULL, 16);
+    c2 = (uint32_t)strtoul(h2, NULL, 16);
+    dir = (int)strtol(d, NULL, 10);
+    if (c1 > 0xFFFFFF || c2 > 0xFFFFFF || dir < 0 || dir > 2) {
+        ack_err("BG", "bad val"); return;
+    }
+    g_cfg.bg_c1 = c1;
+    g_cfg.bg_c2 = c2;
+    g_cfg.bg_dir = (uint8_t)dir;
+    if (cfg_save(&g_cfg) != 0) { ack_err("BG", "ef save fail"); return; }
+    xSemaphoreTake(lvgl_mutex, portMAX_DELAY);
+    bg_apply();
+    xSemaphoreGive(lvgl_mutex);
+    ack("OK", "BG", args[1]);
+}
+
 /* Claude Code 状态监控开关: #XMON,<0|1> */
 static void cmd_mon(char **args, int nargs)
 {
@@ -353,17 +505,15 @@ static void cmd_sta(void)
 static void xcmd_dispatch(void)
 {
     char *rest = (char *)line_buf + 2;
-    char *args[4];
+    char *args[5];
     int nargs = 0;
     char *p;
 
     line_buf[line_len] = '\0';   /* 确保字符串终止,防上次残留污染 */
-    printf("[XCMD] rx(%d):", line_len);
-    for (int i = 0; i < line_len; i++) printf(" %02X", line_buf[i]);
-    printf("\r\n");
+    printf("[XCMD] rx(%d)\r\n", line_len);
 
     args[nargs++] = rest;
-    for (p = rest; *p && nargs < 4; p++) {
+    for (p = rest; *p && nargs < 5; p++) {
         if (*p == ',') { *p = 0; args[nargs++] = p + 1; }
     }
     if (nargs < 1) return;
@@ -380,6 +530,11 @@ static void xcmd_dispatch(void)
     else if (strcmp(args[0], "MON")  == 0) cmd_mon(args, nargs);
     else if (strcmp(args[0], "LAMP") == 0) cmd_lamp(args, nargs);
     else if (strcmp(args[0], "CLOCK") == 0) cmd_clock(args, nargs);
+    else if (strcmp(args[0], "IMGSTART") == 0) cmd_imgstart(args, nargs);
+    else if (strcmp(args[0], "IMG") == 0) cmd_img(args, nargs);
+    else if (strcmp(args[0], "IMGEND") == 0) cmd_imgend(args, nargs);
+    else if (strcmp(args[0], "WALL") == 0) cmd_wall(args, nargs);
+    else if (strcmp(args[0], "BG")   == 0) cmd_bg(args, nargs);
     else if (strcmp(args[0], "WXAPI") == 0) cmd_wxapi(args, nargs);
     else if (strcmp(args[0], "WXKEY") == 0) cmd_wxkey(args, nargs);
     else if (strcmp(args[0], "WXCITY") == 0) cmd_wxcity(args, nargs);
@@ -405,8 +560,11 @@ static void xcmd_feed(const uint8_t *data, int len)
         } else if (line_len < XCMD_LINE_MAX - 1) {
             line_buf[line_len++] = c;
         } else {
+            /* 行溢出(粘帧超限): 整行作废。必须丢弃到 '\n' 为止,
+             * 否则残留的半个粘帧会污染下一帧(下一帧被吞、ACK 超时) */
             printf("[XCMD] line overflow, dropped\r\n");
             line_len = 0;
+            while (i < len && data[i] != '\n') i++;  /* '\n' 由外层 for 的 i++ 跳过 */
         }
     }
 }
@@ -415,14 +573,12 @@ static void xcmd_feed(const uint8_t *data, int len)
 
 static void xcmd_uart_cb(int fd, void *param)
 {
-    char tmp[64];
+    static char tmp[256];   /* 静态: 避免压榨 yloop 任务栈; 回调串行执行无并发 */
     int n;
 
-    /* 限次循环读:排空 FIFO 以拼接被拆包的命令(每次中断只带一部分),
-       最多 8 次(512B)防止 RX 噪声洪水让 yloop 卡死 */
-    for (int i = 0; i < 8; i++) {
-        n = aos_read(fd, tmp, sizeof(tmp));
-        if (n <= 0) break;
+    /* 循环读到 RX 流缓冲空(非阻塞, 空时立即返回 0):
+       整帧必须一次回调收完整, 否则残余字节留到下次回调(可能不再触发) */
+    while ((n = aos_read(fd, tmp, sizeof(tmp))) > 0) {
         xcmd_feed((uint8_t *)tmp, n);
     }
 }

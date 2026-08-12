@@ -43,6 +43,29 @@ and configuration via UART commands with flash persistence.
 | 🪟 Flashing | One-click Windows flashing (zero install) |
 | 🐧 Platform | Linux / WSL / MSYS2 supported |
 
+### 🖥️ PC Companion App (WB2SerialTool)
+
+The PC software used with this project is **`serial_tool/dist/WB2SerialTool.exe`** —
+a single-file Windows GUI app, **no installation required**, run it directly.
+It talks to the board over UART (same protocol as the firmware's `xcmd`):
+
+| Capability | Description |
+|-----------|-------------|
+| 📡 Serial | Port / baud setup (default **2 Mbps**), connection status |
+| 📶 WiFi | Push SSID / password / city on the fly |
+| 🌦️ Weather | Set weather API provider (Gaode / QWeather) and keys |
+| 🖼️ Wallpaper | Upload images over UART (no flasher needed), set playback animation |
+| ⏱️ Timing | Independent display seconds for **wallpaper** and **clock** (1–60 s) |
+| 🎨 Background | Color picker for clock-screen background + gradient direction (solid / horizontal / vertical) |
+| 🔘 Quick | One-click command buttons (ping / status / version) |
+
+Settings persist to `config.json` next to the exe. Source lives in
+[`serial_tool/`](serial_tool/) (PySide6 + qfluentwidgets); rebuild with
+`build.bat` (PyInstaller).
+
+> 💡 Everything in the app can also be sent by hand — see
+> [Serial Protocol](#-serial-protocol-xcmd) below.
+
 ### 🔌 Wiring
 
 | ST7789 | WB2 Pin | | ST7789 | WB2 Pin |
@@ -130,6 +153,11 @@ WB2-clock/
 ├── flash.sh              # One-click: sync UI + build + flash
 ├── sync_gui.sh           # GUI Guider → project sync (UI devs only)
 ├── Windows烧录/           # Windows zero-install flashing (self-contained)
+├── serial_tool/          # PC companion app (PySide6 source + exe)
+│   ├── dist/WB2SerialTool.exe  # ⭐ The PC software you actually run
+│   ├── main.py           # App entry (PyInstaller target)
+│   ├── app/              # Serial, protocol, WiFi/weather/wallpaper widgets
+│   └── build.bat         # Rebuild exe on Windows
 └── WB2-clock/            # Source (dir name must match outer dir)
     ├── main.c            # Entry: LCD(software SPI) + LVGL + WiFi + SNTP
     ├── custom/           # ⚠ Hand-written code, never synced by GUI Guider
@@ -234,6 +262,29 @@ Example — switch to QWeather and set the API key:
 | 🪟 烧录 | Windows 一键烧录（零安装） |
 | 🐧 平台 | Linux / WSL / MSYS2 |
 
+### 🖥️ PC 配套软件（WB2SerialTool）
+
+本项目配套的 PC 软件就是 **`serial_tool/dist/WB2SerialTool.exe`** ——
+Windows 单文件 GUI，**免安装，直接双击运行**，通过串口和板子通信
+（协议与固件 `xcmd` 完全一致）：
+
+| 功能 | 说明 |
+|------|------|
+| 📡 串口 | 端口 / 波特率设置（默认 **2Mbps**）、连接状态 |
+| 📶 WiFi | 在线下发 SSID / 密码 / 城市 |
+| 🌦️ 天气 | 切换天气源（高德 / 和风）并下发 API Key |
+| 🖼️ 壁纸 | 串口直接上传图片（无需烧录器），可选切换动画 |
+| ⏱️ 时长 | **图片**与**时钟**各自独立的显示秒数（1–60 秒） |
+| 🎨 背景 | 时钟屏背景颜色面板 + 渐变方向（纯色 / 水平 / 垂直） |
+| 🔘 快捷 | 一键命令按钮（PING / 状态 / 版本） |
+
+设置自动保存到 exe 同目录的 `config.json`。源码在
+[`serial_tool/`](serial_tool/)（PySide6 + qfluentwidgets），
+Windows 上跑 `build.bat` 即可用 PyInstaller 重新打包。
+
+> 💡 软件里能发的命令，手工串口也能发——格式见下方
+> [串口协议](#-串口协议xcmd)。
+
 ### 🔌 接线
 
 | ST7789 屏 | WB2 引脚 | | ST7789 屏 | WB2 引脚 |
@@ -321,6 +372,11 @@ WB2-clock/
 ├── flash.sh              # 一键: 同步UI + 编译 + 选串口/波特率 + 烧录
 ├── sync_gui.sh           # GUI Guider → 项目同步（仅 UI 开发者）
 ├── Windows烧录/           # Windows 零安装一键烧录（工具全内置）
+├── serial_tool/          # PC 配套软件（PySide6 源码 + exe）
+│   ├── dist/WB2SerialTool.exe  # ⭐ 日常使用的就是它
+│   ├── main.py           # 程序入口（PyInstaller 打包目标）
+│   ├── app/              # 串口/协议/WiFi/天气/壁纸面板
+│   └── build.bat         # Windows 下重新打包 exe
 └── WB2-clock/            # 源码（目录名必须与外层同名）
     ├── main.c            # 入口: LCD(软件SPI) + LVGL + WiFi + SNTP
     ├── custom/           # ⚠ 手写代码，不随 GUI Guider 同步
