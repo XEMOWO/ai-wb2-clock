@@ -20,10 +20,18 @@ from app.config import load, save
 from app.protocol import (build_cfg, build_city, build_mon, build_lamp,
                           build_wxapi, build_wxkey, build_clock, build_wall,
                           build_bg)
-from app.wall_upload import CHUNK, AckWaiter, WallUploadThread, process_image, build_test_image
+from app.wall_upload import (CHUNK, AckWaiter, WallUploadThread, process_image,
+                             build_test_image, BOOT_W, BOOT_H)
 from app.wall_crop import WallCropDialog, rgb565_to_qimage
+from app.cities import CITIES
 
-WX_PROVIDERS = [("amap", "高德天气 amap"), ("qweather", "和风天气 qweather")]
+WX_PROVIDERS = [("amap", "高德天气 amap"), ("qweather", "和风天气 qweather"),
+                ("openmeteo", "Open-Meteo (免费免Key)")]
+
+# 高德候选城市(adcode 前缀), 切回 amap/qweather 时恢复
+AMAP_CITY_ITEMS = ["440306 宝安区", "440305 南山区", "440304 福田区",
+                   "440303 罗湖区", "440300 深圳市", "110000 北京市",
+                   "310000 上海市", "440100 广州市"]
 
 # 壁纸/时钟切换过渡动画 (与固件 g_cfg.wall_anim 一一对应)
 WALL_ANIMS = ["无动画", "淡入淡出", "左滑推入", "右滑推入", "上滑推入", "缩放淡入", "随机"]
@@ -104,9 +112,7 @@ class WifiWidget(QWidget):
         self.city_edit.setPlaceholderText("如 440306")
         self.city_edit.setText(self._cfg.get("last_city", "440306"))
         self.city_combo = ComboBox(card)
-        self.city_combo.addItems(["440306 宝安区", "440305 南山区", "440304 福田区",
-                                  "440303 罗湖区", "440300 深圳市", "110000 北京市",
-                                  "310000 上海市", "440100 广州市"])
+        self.city_combo.addItems(AMAP_CITY_ITEMS)
         self.city_combo.currentIndexChanged.connect(self._on_city_combo_changed)
         row.addWidget(self.city_edit, 1)
         row.addWidget(self.city_combo)
@@ -197,6 +203,7 @@ class WifiWidget(QWidget):
         self.wx_combo.currentIndexChanged.connect(self._on_wx_provider_changed)
 
         key_row = QHBoxLayout()
+        self.wx_key_label = BodyLabel("API Key:", card3)
         self.wx_key_edit = LineEdit(card3)
         self.wx_key_edit.setPlaceholderText("API Key (必填)")
         self.wx_key_edit.setEchoMode(QLineEdit.Password)
@@ -205,9 +212,12 @@ class WifiWidget(QWidget):
             else self._cfg.get("last_qw_key", ""))
         self.btn_wxkey = PrimaryPushButton(FluentIcon.SEND, "下发 API Key", card3)
         self.btn_wxkey.clicked.connect(self._send_wxkey)
+        key_row.addWidget(self.wx_key_label)
         key_row.addWidget(self.wx_key_edit, 1)
         key_row.addWidget(self.btn_wxkey)
         form3.addLayout(key_row)
+        self.wx_key_edit.textChanged.connect(self._on_wx_key_edited)
+        self._on_wx_provider_changed(0)      # 初始化输入行状态
 
         cred_row = QHBoxLayout()
         self.wx_cred_edit = LineEdit(card3)
@@ -317,6 +327,56 @@ class WifiWidget(QWidget):
         form_wall.addWidget(wall_play_hint)
         root.addWidget(card_wall)
 
+        # ===== 卡片 5b: 开机图上传 =====
+        card_boot = CardWidget(self)
+        form_boot = QVBoxLayout(card_boot)
+
+        boot_top = QHBoxLayout()
+        self.chk_boot = SwitchButton("开机图 (上电显示 2 秒)", card_boot)
+        self.chk_boot.setChecked(bool(self._cfg.get("last_boot_on", True)))
+        self.chk_boot.checkedChanged.connect(self._send_boot_on)
+        boot_top.addWidget(self.chk_boot)
+        boot_top.addStretch(1)
+        form_boot.addLayout(boot_top)
+
+        boot_file_row = QHBoxLayout()
+        self.boot_file = LineEdit(card_boot)
+        self.boot_file.setReadOnly(True)
+        self.boot_file.setPlaceholderText("选择图片 (JPG/PNG), 裁剪框内缩放/移动后上传")
+        self.btn_boot_pick = PushButton(FluentIcon.PHOTO, "选择图片", card_boot)
+        self.btn_boot_pick.clicked.connect(self._pick_boot)
+        boot_file_row.addWidget(self.boot_file, 1)
+        boot_file_row.addWidget(self.btn_boot_pick)
+        form_boot.addLayout(boot_file_row)
+
+        self.boot_preview = QLabel(card_boot)
+        self.boot_preview.setFixedSize(200, 138)   # 320:220 等比缩到 200 宽
+        self.boot_preview.setAlignment(Qt.AlignCenter)
+        self.boot_preview.setStyleSheet("border: 1px dashed #555; color: #666;")
+        self.boot_preview.setText("预览 320x220")
+        self.boot_preview.setScaledContents(True)
+        form_boot.addWidget(self.boot_preview, alignment=Qt.AlignCenter)
+
+        boot_btn_row = QHBoxLayout()
+        self.btn_boot_clear = PushButton(FluentIcon.DELETE, "清除开机图", card_boot)
+        self.btn_boot_clear.clicked.connect(self._clear_boot)
+        self.btn_boot_up = PrimaryPushButton(FluentIcon.UP, "上传开机图", card_boot)
+        self.btn_boot_up.setEnabled(False)
+        self.btn_boot_up.clicked.connect(self._start_boot_upload)
+        self.boot_progress = QProgressBar(card_boot)
+        self.boot_progress.setRange(0, 100)
+        self.boot_progress.setValue(0)
+        self.boot_progress.setFixedWidth(160)
+        boot_btn_row.addWidget(self.btn_boot_clear)
+        boot_btn_row.addWidget(self.btn_boot_up)
+        boot_btn_row.addWidget(self.boot_progress)
+        boot_btn_row.addStretch(1)
+        form_boot.addLayout(boot_btn_row)
+        boot_hint = BodyLabel("上传约 2-4 秒; 开机图在时钟之前全屏显示 2 秒, 开关可随时启用/停用")
+        boot_hint.setStyleSheet("color: #808080;")
+        form_boot.addWidget(boot_hint)
+        root.addWidget(card_boot)
+
         # ===== 下发结果 =====
         root.addWidget(BodyLabel("下发结果:"))
         self.result = TextEdit(self)
@@ -366,8 +426,16 @@ class WifiWidget(QWidget):
         ssid = self.ssid_edit.text().strip()
         pwd = self.pwd_edit.text().strip()
         city = self.city_edit.text().strip()
+        if self._current_provider() == "openmeteo":
+            # 统一以"城市名"输入框为准(城市卡片是只读同步显示)
+            city = self.wx_key_edit.text().strip() or city
         if not ssid and not pwd and not city:
             self.result.append("[工具] 至少填写一项才能下发")
+            return
+        if city and self._current_provider() == "openmeteo" and city.isdigit():
+            self.result.append("[工具] Open-Meteo 需要中文城市名(如\"深圳\"), 数字 adcode 不识别")
+            InfoBar.error("城市格式错误", "Open-Meteo 请输入中文城市名", parent=self,
+                          position=InfoBarPosition.TOP_RIGHT)
             return
         self._cfg["last_ssid"] = ssid
         self._cfg["last_city"] = city
@@ -378,8 +446,16 @@ class WifiWidget(QWidget):
 
     def _send_city(self):
         city = self.city_edit.text().strip()
+        if self._current_provider() == "openmeteo":
+            # 统一以"城市名"输入框为准(城市卡片是只读同步显示)
+            city = self.wx_key_edit.text().strip() or city
         if not city:
             self.result.append("[工具] 城市不能为空")
+            return
+        if self._current_provider() == "openmeteo" and city.isdigit():
+            self.result.append("[工具] Open-Meteo 需要中文城市名(如\"深圳\"), 数字 adcode 不识别")
+            InfoBar.error("城市格式错误", "Open-Meteo 请输入中文城市名", parent=self,
+                          position=InfoBarPosition.TOP_RIGHT)
             return
         self._cfg["last_city"] = city
         save(self._cfg)
@@ -408,6 +484,9 @@ class WifiWidget(QWidget):
         name = self.city_query_edit.text().strip()
         if not name:
             self.result.append("[工具] 请输入城市名")
+            return
+        if self._current_provider() == "openmeteo":
+            self.result.append("[工具] Open-Meteo 免 Key: 设备联网后自动反查城市, 无需手动查询")
             return
         key = ""
         if self._current_provider() == "amap":
@@ -523,6 +602,75 @@ class WifiWidget(QWidget):
         InfoBar.error("壁纸上传失败", msg, parent=self,
                       position=InfoBarPosition.TOP_RIGHT)
 
+    # ---- 开机图上传 (320x220 全屏, 裁剪框调整) ----
+    def _pick_boot(self):
+        from PySide6.QtWidgets import QFileDialog, QDialog
+        from app.wall_crop import WallCropDialog, rgb565_to_qimage
+        path, _ = QFileDialog.getOpenFileName(self, "选择开机图", "",
+                                              "图片 (*.png *.jpg *.jpeg *.bmp);;所有文件 (*)")
+        if not path:
+            return
+        self.boot_file.setText(path)
+        self._cfg["last_boot"] = path
+        save(self._cfg)
+        try:
+            dlg = WallCropDialog(path, BOOT_W, BOOT_H, self)
+            if dlg.exec() != QDialog.Accepted:
+                self.result.append("[工具] 已取消裁剪, 未选开机图")
+                return
+            data = dlg.export()
+            self._boot_data = data
+            self.boot_preview.setPixmap(
+                QPixmap.fromImage(rgb565_to_qimage(data, BOOT_W, BOOT_H)))
+            self.btn_boot_up.setEnabled(True)
+            self.result.append(f"[工具] 已调整开机图: {path} ({len(data)} 字节 RGB565)")
+        except Exception as e:
+            self.result.append(f"[工具] 图片读取失败: {e}")
+            InfoBar.error("图片读取失败", str(e), parent=self,
+                          position=InfoBarPosition.TOP_RIGHT)
+
+    def _send_boot_on(self, on: bool):
+        from app.protocol import build_bootimg
+        self._cfg["last_boot_on"] = on
+        save(self._cfg)
+        self._on_send(build_bootimg(on))
+        self.result.append(f"[工具] 开机图{'已开启' if on else '已关闭'}")
+
+    def _start_boot_upload(self):
+        if getattr(self, "_boot_data", None) is None:
+            self.result.append("[工具] 请先选择开机图")
+            return
+        self.btn_boot_up.setEnabled(False)
+        self.boot_progress.setValue(0)
+        self.result.append(f"[工具] 开始上传开机图 ({len(self._boot_data)} 字节, "
+                           f"{(len(self._boot_data) + CHUNK - 1) // CHUNK} 块)...")
+        self._boot_thread = WallUploadThread(self._boot_data, self._on_send,
+                                             self._wall_waiter, img_type=1, parent=self)
+        self._boot_thread.progress.connect(
+            lambda d, t: self.boot_progress.setValue(int(d * 100 / t) if t else 0))
+        self._boot_thread.succeeded.connect(self._on_boot_done)
+        self._boot_thread.failed.connect(self._on_boot_failed)
+        self._boot_thread.retry_note.connect(
+            lambda m: self.result.append(f"[工具] {m}"))
+        self._boot_thread.start()
+
+    def _on_boot_done(self):
+        self.btn_boot_up.setEnabled(True)
+        self.result.append("[工具] 开机图上传完成, 下次上电显示 2 秒")
+        InfoBar.success("开机图上传完成", "下次上电时显示 2 秒", parent=self,
+                        position=InfoBarPosition.TOP_RIGHT)
+
+    def _on_boot_failed(self, msg: str):
+        self.btn_boot_up.setEnabled(True)
+        self.result.append(f"[工具] 开机图上传失败: {msg}")
+        InfoBar.error("开机图上传失败", msg, parent=self,
+                      position=InfoBarPosition.TOP_RIGHT)
+
+    def _clear_boot(self):
+        from app.protocol import build_bootclr
+        self._on_send(build_bootclr())
+        self.result.append("[工具] 已发送清除开机图命令")
+
     # ---- 图播放 ----
     def _send_wall_play(self, *_args):
         mode = 1 if self.chk_wall.isChecked() else 0
@@ -579,11 +727,44 @@ class WifiWidget(QWidget):
                 return
 
     def _on_wx_provider_changed(self, _i: int):
-        """切源时把 Key 输入框换成对应源的默认值(高德/和风各自 Key)"""
+        """切源时: 下方输入行按源切换 — Open-Meteo 变\"城市名\", 高德/和风变 API Key;
+        城市下拉: Open-Meteo 用 334 地级市中文名, 高德/和风用 adcode 候选"""
         prov = self._current_provider()
-        key = (self._cfg.get("last_amap_key", "") if prov == "amap"
-               else self._cfg.get("last_qw_key", ""))
-        self.wx_key_edit.setText(key)
+        if prov == "openmeteo":
+            self.wx_key_label.setText("城市名:")
+            self.wx_key_edit.setEnabled(True)
+            self.wx_key_edit.setEchoMode(QLineEdit.Normal)
+            self.wx_key_edit.setPlaceholderText("输入城市名, 如 深圳")
+            if self.wx_key_edit.text().strip().isdigit():
+                self.wx_key_edit.clear()        # 旧 adcode 数字对 Open-Meteo 无效
+            self.btn_wxkey.setText("下发城市")
+            self.btn_city_query.setEnabled(False)
+            self.city_edit.setReadOnly(True)    # 统一以"城市名"框为准
+            self.city_edit.setPlaceholderText("城市名 (同步上方输入)")
+            self.city_combo.blockSignals(True)
+            self.city_combo.clear()
+            self.city_combo.addItems(CITIES)
+            self.city_combo.blockSignals(False)
+            if self.city_edit.text().strip().isdigit():
+                self.city_edit.clear()
+            if self.wx_key_edit.text().strip() and not self.wx_key_edit.text().strip().isdigit():
+                self.city_edit.setText(self.wx_key_edit.text().strip())
+        else:
+            self.wx_key_label.setText("API Key:")
+            self.wx_key_edit.setEnabled(True)
+            self.wx_key_edit.setEchoMode(QLineEdit.Password)
+            self.wx_key_edit.setPlaceholderText("API Key (必填)")
+            key = (self._cfg.get("last_amap_key", "") if prov == "amap"
+                   else self._cfg.get("last_qw_key", ""))
+            self.wx_key_edit.setText(key)
+            self.btn_wxkey.setText("下发 API Key")
+            self.btn_city_query.setEnabled(True)
+            self.city_edit.setReadOnly(False)
+            self.city_edit.setPlaceholderText("如 440306")
+            self.city_combo.blockSignals(True)
+            self.city_combo.clear()
+            self.city_combo.addItems(AMAP_CITY_ITEMS)
+            self.city_combo.blockSignals(False)
 
     def _send_wxapi(self):
         prov = self._current_provider()
@@ -592,11 +773,29 @@ class WifiWidget(QWidget):
         self._on_send(build_wxapi(prov))
         self.result.append(f"TX→ #XWXAPI ({prov})")
 
+    def _on_wx_key_edited(self, text: str):
+        """Open-Meteo 模式: 城市名输入框与上方城市卡片实时同步"""
+        if self._current_provider() == "openmeteo":
+            self.city_edit.setText(text.strip())
+
     def _send_wxkey(self):
         prov = self._current_provider()
         key = self.wx_key_edit.text().strip()
         if not key:
             self.result.append("[工具] API Key 不能为空")
+            return
+        if prov == "openmeteo":
+            # Open-Meteo 免 Key: 该输入行变城市名, 直接下发 #XCITY
+            if key.isdigit():
+                self.result.append("[工具] Open-Meteo 需要中文城市名(如\"深圳\"), 数字 adcode 不识别")
+                InfoBar.error("城市格式错误", "请输入中文城市名", parent=self,
+                              position=InfoBarPosition.TOP_RIGHT)
+                return
+            self.city_edit.setText(key)
+            self._cfg["last_city"] = key
+            save(self._cfg)
+            self._on_send(build_city(key))
+            self.result.append(f"TX→ #XCITY ({key})")
             return
         cred = self.wx_cred_edit.text().strip()
         if prov == "amap":

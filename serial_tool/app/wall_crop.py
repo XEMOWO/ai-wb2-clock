@@ -1,9 +1,9 @@
 """
-壁纸裁剪对话框 — 微信头像式调整: 固定 320:190 裁剪区,
+裁剪对话框 — 微信头像式调整: 固定比例裁剪区(壁纸 320:190 / 开机图 320:220),
 滚轮缩放图片、拖动平移, 框内即上传内容; 确认后导出 RGB565。
 
-裁剪区 = 整个视口 (480x285, 即 320:190 × 1.5), 图片在其内自由缩放/移动,
-导出时按当前变换从原图裁出 320x190(越界处补黑)。
+裁剪区 = 整个视口 (输出尺寸 × 1.5), 图片在其内自由缩放/移动,
+导出时按当前变换从原图裁出输出尺寸(越界处补黑)。
 """
 from __future__ import annotations
 
@@ -24,8 +24,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-CROP_W, CROP_H = 480, 285   # 裁剪区场景尺寸 (320:190 × 1.5)
-OUT_W, OUT_H = 320, 190     # 输出(上传)尺寸
+OUT_W, OUT_H = 320, 190     # 输出(上传)尺寸(壁纸默认)
 
 
 class CropView(QGraphicsView):
@@ -44,28 +43,32 @@ class CropView(QGraphicsView):
 
 
 class WallCropDialog(QDialog):
-    """固定 320:190 裁剪区: 滚轮缩放 + 拖动平移, export() 返回 RGB565 字节"""
+    """裁剪区(输出尺寸 × 1.5): 滚轮缩放 + 拖动平移, export() 返回 RGB565 字节
+    支持任意输出尺寸(壁纸 320x190 / 开机图 320x220)"""
 
-    def __init__(self, path: str, parent=None):
+    def __init__(self, path: str, out_w: int = OUT_W, out_h: int = OUT_H,
+                 parent=None):
         super().__init__(parent)
-        self.setWindowTitle("调整壁纸 (滚轮缩放 / 拖动移动)")
+        self.setWindowTitle(f"调整图片 {out_w}x{out_h} (滚轮缩放 / 拖动移动)")
         self.resize(520, 420)
         self._path = path
+        self._out_w, self._out_h = out_w, out_h
+        self._cw, self._ch = int(out_w * 1.5), int(out_h * 1.5)   # 裁剪区场景尺寸
         with Image.open(path) as im:
             self._orig_w, self._orig_h = im.size
 
         # 初始 contain 显示尺寸(完整显示, 用户再放大裁切)
-        self._scale0 = min(CROP_W / self._orig_w, CROP_H / self._orig_h)
+        self._scale0 = min(self._cw / self._orig_w, self._ch / self._orig_h)
         self._iw0 = self._orig_w * self._scale0
         self._ih0 = self._orig_h * self._scale0
         self._zoom = 1.0
 
         # 场景: 黑底 + 裁剪区(白框 + 三等分辅助线)
-        self._scene = QGraphicsScene(0, 0, CROP_W, CROP_H)
+        self._scene = QGraphicsScene(0, 0, self._cw, self._ch)
         self._scene.setBackgroundBrush(QColor(20, 20, 20))
         self._view = CropView(self._scene)
-        self._view.setFixedSize(CROP_W + 4, CROP_H + 4)
-        self._view.setSceneRect(QRectF(0, 0, CROP_W, CROP_H))
+        self._view.setFixedSize(self._cw + 4, self._ch + 4)
+        self._view.setSceneRect(QRectF(0, 0, self._cw, self._ch))
         self._view.zoom_cb = self._apply_zoom
 
         # 图片 item(缩放绕 item 中心, 拖拽平移)
@@ -73,24 +76,24 @@ class WallCropDialog(QDialog):
             max(1, int(round(self._iw0))), max(1, int(round(self._ih0))),
             Qt.KeepAspectRatio, Qt.SmoothTransformation)
         self._item = QGraphicsPixmapItem(QPixmap.fromImage(disp))
-        self._item.setPos(CROP_W / 2 - self._iw0 / 2,
-                          CROP_H / 2 - self._ih0 / 2)
+        self._item.setPos(self._cw / 2 - self._iw0 / 2,
+                          self._ch / 2 - self._ih0 / 2)
         self._item.setTransformOriginPoint(self._iw0 / 2, self._ih0 / 2)
         self._item.setFlag(QGraphicsPixmapItem.ItemIsMovable, True)
         self._scene.addItem(self._item)
 
         # 裁剪框: 白框 + 三等分线(构图辅助)
-        frame = QGraphicsRectItem(0, 0, CROP_W, CROP_H)
+        frame = QGraphicsRectItem(0, 0, self._cw, self._ch)
         frame.setPen(QPen(QColor(255, 255, 255, 200), 2))
         frame.setZValue(10)
         self._scene.addItem(frame)
-        for gx in (CROP_W // 3, CROP_W * 2 // 3):
-            l1 = QGraphicsRectItem(gx, 0, 1, CROP_H)
+        for gx in (self._cw // 3, self._cw * 2 // 3):
+            l1 = QGraphicsRectItem(gx, 0, 1, self._ch)
             l1.setPen(QPen(QColor(255, 255, 255, 60)))
             l1.setZValue(10)
             self._scene.addItem(l1)
-        for gy in (CROP_H // 3, CROP_H * 2 // 3):
-            l2 = QGraphicsRectItem(0, gy, CROP_W, 1)
+        for gy in (self._ch // 3, self._ch * 2 // 3):
+            l2 = QGraphicsRectItem(0, gy, self._cw, 1)
             l2.setPen(QPen(QColor(255, 255, 255, 60)))
             l2.setZValue(10)
             self._scene.addItem(l2)
@@ -117,7 +120,8 @@ class WallCropDialog(QDialog):
         self._item.setScale(self._zoom)
 
     def export(self) -> bytes:
-        """当前裁剪区 → 320x190 RGB565 小端字节流(越界处补黑)"""
+        """当前裁剪区 → out_w×out_h RGB565 小端字节流(越界处补黑)"""
+        ow, oh = self._out_w, self._out_h
         z = self._zoom
         cw, ch = self._iw0 * z, self._ih0 * z
         cx = self._item.pos().x() + self._iw0 / 2   # item 中心(缩放绕中心)
@@ -125,7 +129,7 @@ class WallCropDialog(QDialog):
         k = self._scale0 * z                        # 场景像素 → 原图像素比
         left, top = cx - cw / 2, cy - ch / 2
         x0, y0 = -left / k, -top / k
-        x1, y1 = (CROP_W - left) / k, (CROP_H - top) / k
+        x1, y1 = (self._cw - left) / k, (self._ch - top) / k
 
         # 原图放进扩黑画布(允许负坐标/超界), 再裁出目标区域
         ix0, iy0 = math.floor(x0), math.floor(y0)
@@ -134,11 +138,11 @@ class WallCropDialog(QDialog):
         img = Image.open(self._path).convert("RGB")
         canvas.paste(img, (-ix0, -iy0))
         region = canvas.crop((x0 - ix0, y0 - iy0, x1 - ix0, y1 - iy0))
-        region = region.resize((OUT_W, OUT_H), Image.LANCZOS)
+        region = region.resize((ow, oh), Image.LANCZOS)
 
         raw = region.tobytes()
-        out = bytearray(OUT_W * OUT_H * 2)
-        for i in range(OUT_W * OUT_H):
+        out = bytearray(ow * oh * 2)
+        for i in range(ow * oh):
             r, g, b = raw[i * 3], raw[i * 3 + 1], raw[i * 3 + 2]
             v = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)   # B 占 5bit
             out[i * 2] = v & 0xFF

@@ -64,9 +64,13 @@ def build_clock(anim: int) -> bytes:
     return f"#XCLOCK,{hex_of('1' if anim else '0')}\r\n".encode("utf-8")
 
 
-def build_imgstart(total: int) -> bytes:
-    """开始壁纸上传: #XIMGSTART,<hex(4字节大端 总字节数)>"""
-    return f"#XIMGSTART,{total.to_bytes(4, 'big').hex()}\r\n".encode("utf-8")
+def build_imgstart(total: int, img_type: int = 0) -> bytes:
+    """开始图片上传: #XIMGSTART,<hex(4字节大端 总字节数)>[,<hex(type)>]
+    type: 0=壁纸(默认) 1=开机图"""
+    s = f"#XIMGSTART,{total.to_bytes(4, 'big').hex()}"
+    if img_type:
+        s += f",{img_type:02x}"
+    return (s + "\r\n").encode("utf-8")
 
 
 def build_img(seq: int, chunk: bytes) -> bytes:
@@ -83,6 +87,16 @@ def build_img(seq: int, chunk: bytes) -> bytes:
 def build_imgend() -> bytes:
     """结束壁纸上传: #XIMGEND (固件校验总量并切换显示)"""
     return b"#XIMGEND\r\n"
+
+
+def build_bootclr() -> bytes:
+    """清除开机图: #XBOOTCLR (移除图片, 上电不再显示)"""
+    return b"#XBOOTCLR\r\n"
+
+
+def build_bootimg(on: bool) -> bytes:
+    """开机图显示开关: #XBOOTIMG,<hex("1"=显示|"0"=停用)>"""
+    return f"#XBOOTIMG,{hex_of('1' if on else '0')}\r\n".encode("utf-8")
 
 
 def build_wall(mode: int, sec: int, anim: int = 0, clock_sec: int | None = None) -> bytes:

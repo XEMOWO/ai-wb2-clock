@@ -14,28 +14,31 @@ from app.protocol import build_imgstart, build_img, build_imgend, str_of
 
 IMG_W = 320          # 可视区宽 (面板 172x320 竖屏横用, 逻辑列 0-319 全有效)
 IMG_H = 190          # 可视区高 (OY=30 起点对齐, 可见 190 行)
+BOOT_W = 320         # 开机图宽 (全屏)
+BOOT_H = 220         # 开机图高 (全屏)
 CHUNK = 1000         # 每块数据字节数 (hex 2000 字符 + 帧头 < 2048 固件行缓冲)
 
 
-def process_image(path: str) -> bytes:
-    """图片 → 320x190 RGB565 小端字节流 (contain 缩放居中: 完整显示, 不足处黑边)
+def process_image(path: str, w: int = IMG_W, h: int = IMG_H) -> bytes:
+    """图片 → w×h RGB565 小端字节流 (contain 缩放居中: 完整显示, 不足处黑边)
 
     与预览(KeepAspectRatio 完整显示)一致: cover 会把比例不符的图左右/上下
     留白裁掉, 实机显示与预览对不上; contain 保留全部内容, 缺的部分补黑边。
+    默认壁纸 320x190; 开机图传 w=BOOT_W, h=BOOT_H。
     """
     from PIL import Image
 
     img = Image.open(path).convert("RGB")
-    scale = min(IMG_W / img.width, IMG_H / img.height)
+    scale = min(w / img.width, h / img.height)
     nw, nh = max(1, round(img.width * scale)), max(1, round(img.height * scale))
     img = img.resize((nw, nh), Image.LANCZOS)
-    canvas = Image.new("RGB", (IMG_W, IMG_H), (0, 0, 0))
-    canvas.paste(img, ((IMG_W - nw) // 2, (IMG_H - nh) // 2))
+    canvas = Image.new("RGB", (w, h), (0, 0, 0))
+    canvas.paste(img, ((w - nw) // 2, (h - nh) // 2))
     img = canvas
 
     raw = img.tobytes()                     # 每像素 R,G,B
-    out = bytearray(IMG_W * IMG_H * 2)
-    for i in range(IMG_W * IMG_H):
+    out = bytearray(w * h * 2)
+    for i in range(w * h):
         r, g, b = raw[i * 3], raw[i * 3 + 1], raw[i * 3 + 2]
         v = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)   # B 占 5bit, 取高 5 位须 >>3 (之前 >>5 白色变黄)
         out[i * 2] = v & 0xFF               # 小端: 低字节在前
@@ -109,11 +112,13 @@ class WallUploadThread(QThread):
     failed = Signal(str)
     retry_note = Signal(str)        # 重试提示(2M 偶发丢字节, 重发覆盖写)
 
-    def __init__(self, data: bytes, send, waiter: AckWaiter, parent=None):
+    def __init__(self, data: bytes, send, waiter: AckWaiter, img_type: int = 0,
+                 parent=None):
         super().__init__(parent)
         self._data = data
         self._send = send           # 线程安全投递到串口队列
         self._waiter = waiter
+        self._img_type = img_type   # 0=壁纸 1=开机图
 
     def run(self):
         try:
@@ -121,7 +126,7 @@ class WallUploadThread(QThread):
             pad = (-len(data)) % CHUNK
             if pad:                             # 补零到块等长: 固件按 seq*len 定位偏移,
                 data = data + b"\x00" * pad     # 最后一块不足 CHUNK 会算错偏移(之前 600B 尾部
-            self._send(build_imgstart(len(data)))   # 被写到 72600 处覆盖第 72 块, 导致 finish 校验失败)。
+            self._send(build_imgstart(len(data), self._img_type))  # 被写到 72600 处覆盖第 72 块, 导致 finish 校验失败)。
             if not self._expect("IMGSTART"):    # 补的 0x00 落在 190 行可视区外, 被屏幕裁掉
                 return
             n = (len(data) + CHUNK - 1) // CHUNK
