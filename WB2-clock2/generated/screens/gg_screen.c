@@ -17,7 +17,7 @@
  *
  * Tool            : GUI Guider
  * Version         : 2.0.0
- * Generated on    : 2026/8/19
+ * Generated on    : 2026/8/25
  * ------------------------------------------------------------------------------
  */
 
@@ -116,7 +116,7 @@ void setup_screen(gg_ui_t * ui)
     lv_obj_set_width(ui->screen.moon, 30);
     lv_obj_set_height(ui->screen.moon, LV_SIZE_CONTENT);
     lv_obj_set_align(ui->screen.moon, LV_ALIGN_TOP_LEFT);
-    lv_obj_set_x(ui->screen.moon, 238);
+    lv_obj_set_x(ui->screen.moon, 242);
     lv_obj_set_y(ui->screen.moon, 32);
     lv_obj_set_scrollbar_mode(ui->screen.moon, LV_SCROLLBAR_MODE_OFF);
     lv_textarea_set_text(ui->screen.moon, "88");
@@ -136,10 +136,10 @@ void setup_screen(gg_ui_t * ui)
 
     // Create textarea: ui->screen.day
     ui->screen.day = lv_textarea_create(ui->screen.screen);
-    lv_obj_set_width(ui->screen.day, 24);
+    lv_obj_set_width(ui->screen.day, 30);
     lv_obj_set_height(ui->screen.day, LV_SIZE_CONTENT);
     lv_obj_set_align(ui->screen.day, LV_ALIGN_TOP_LEFT);
-    lv_obj_set_x(ui->screen.day, 282);
+    lv_obj_set_x(ui->screen.day, 284);
     lv_obj_set_y(ui->screen.day, 32);
     lv_obj_set_scrollbar_mode(ui->screen.day, LV_SCROLLBAR_MODE_OFF);
     lv_textarea_set_text(ui->screen.day, "88");
@@ -162,7 +162,7 @@ void setup_screen(gg_ui_t * ui)
     lv_obj_set_width(ui->screen.slash, 14);
     lv_obj_set_height(ui->screen.slash, LV_SIZE_CONTENT);
     lv_obj_set_align(ui->screen.slash, LV_ALIGN_TOP_LEFT);
-    lv_obj_set_x(ui->screen.slash, 266);
+    lv_obj_set_x(ui->screen.slash, 270);
     lv_obj_set_y(ui->screen.slash, 32);
     lv_obj_set_scrollbar_mode(ui->screen.slash, LV_SCROLLBAR_MODE_OFF);
     lv_textarea_set_text(ui->screen.slash, "/");
@@ -185,7 +185,7 @@ void setup_screen(gg_ui_t * ui)
     lv_obj_set_width(ui->screen.week, 44);
     lv_obj_set_height(ui->screen.week, LV_SIZE_CONTENT);
     lv_obj_set_align(ui->screen.week, LV_ALIGN_TOP_LEFT);
-    lv_obj_set_x(ui->screen.week, 240);
+    lv_obj_set_x(ui->screen.week, 244);
     lv_obj_set_y(ui->screen.week, 75);
     lv_obj_set_scrollbar_mode(ui->screen.week, LV_SCROLLBAR_MODE_OFF);
     lv_textarea_set_text(ui->screen.week, "Wed");
@@ -208,7 +208,7 @@ void setup_screen(gg_ui_t * ui)
     lv_obj_set_width(ui->screen.week_num, 15);
     lv_obj_set_height(ui->screen.week_num, LV_SIZE_CONTENT);
     lv_obj_set_align(ui->screen.week_num, LV_ALIGN_TOP_LEFT);
-    lv_obj_set_x(ui->screen.week_num, 290);
+    lv_obj_set_x(ui->screen.week_num, 292);
     lv_obj_set_y(ui->screen.week_num, 75);
     lv_obj_set_scrollbar_mode(ui->screen.week_num, LV_SCROLLBAR_MODE_OFF);
     lv_textarea_set_text(ui->screen.week_num, "8");

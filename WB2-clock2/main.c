@@ -152,12 +152,15 @@ static void boot_logo_show(void)
     vTaskDelay(pdMS_TO_TICKS(2000));
 }
 /* 出厂重置标记: 版本号变化时, 新固件首次启动清空全部旧设置+媒体分区
- * (相当于全新出厂设备, 用户无需上位机)。之后重刷同版本不再清。 */
-#define FW_VER "20260819-1"
+ * (相当于全新出厂设备, 用户无需上位机)。之后重刷同版本不再清。
+ * 版本号用编译时间戳自动生成: 每次重新编译烧录, 首次开机自动恢复出厂
+ * (进配网), 配网成功后的重启/断电(固件未变)不受影响。 */
+#define FW_VER "dev-" __DATE__ "-" __TIME__
 
 gg_ui_t guider_ui;
 SemaphoreHandle_t lvgl_mutex;   /* weather.c 共享 */
 int g_wall_vis = 0;             /* 图播放: 当前是否只显示壁纸(xcmd 上传完成时置 1) */
+int g_wifi_fw_started = 0;      /* WiFi 固件任务/PM 是否已启动 (只能初始化一次, provision.c 共用) */
 char g_time_str[32] = "Connecting...";
 int  g_wday = -1;               /* 星期 0=周日..6=周六, SNTP 同步后有效 */
 
@@ -323,9 +326,24 @@ static void sntp_task(void *pv)
 /* ===== WiFi ===== */
 static wifi_conf_t wconf={.country_code="CN"};
 static uint8_t svc_started=0;   /* GOT_IP 服务守卫,防重连后重复建任务 */
+static volatile int g_got_ip=0; /* 上电后是否连上过 WiFi (连接超时判定用) */
+#define CONN_TO_MS (45 * 1000)  /* 上电连接超时: SDK 连接失败后每 ~2s 自动重连(全信道
+                                 * 扫描一轮约 3~6s), 45s ≈ 8~10 轮重试, 仍连不上
+                                 * (路由器故障/密码被改/信号到不了) → 自动进配网 */
 static void wifi_connect(char *s,char *p){
     wifi_interface_t iface=wifi_mgmr_sta_enable();
     wifi_mgmr_sta_connect(iface,s,p,NULL,NULL,0,0);
+}
+
+/* 仅上电这一次等待: 已配置 WiFi 45s 内无 GOT_IP → 自动进配网重配。
+ * 连上之后的运行中断网不算, 走离线时钟 */
+static void conn_timeout_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(CONN_TO_MS));
+    if (!g_got_ip && !prov_is_active())
+        prov_enter();   /* provision.c: 停 STA + 切配网 UI + 启 AP */
+    vTaskDelete(NULL);
 }
 
 static void wifi_cb(input_event_t *ev,void *pv){
@@ -336,6 +354,7 @@ static void wifi_cb(input_event_t *ev,void *pv){
             wifi_connect(g_cfg.ssid,g_cfg.pwd); break;
         case CODE_WIFI_ON_GOT_IP:
             printf("[WiFi] GOT IP\r\n");
+            g_got_ip=1;
             xcmd_send_event("GOT_IP",xcmd_ip_str());
             if(!svc_started){
                 svc_started=1;
@@ -346,9 +365,15 @@ static void wifi_cb(input_event_t *ev,void *pv){
                 }
             }
             break;
-        case CODE_WIFI_ON_DISCONNECT:
+        case CODE_WIFI_ON_DISCONNECT: {
+            /* 打印断线原因(便于排查偶发连接失败): 状态码由 SDK 置位,
+             * 常见 3=4way 握手超时/密码错, 7=未找到 AP, 10=认证失败 */
+            int sc = 0;
+            wifi_mgmr_status_code_get(&sc);
+            printf("[WiFi] DISCONNECT (%s)\r\n", wifi_mgmr_status_code_str((uint16_t)sc));
             xcmd_send_event("WIFI_DISCONNECT",g_cfg.ssid);
             break;
+        }
         default: break;
     }
 }
@@ -378,6 +403,7 @@ void bg_apply(void)
 static void wifi_entry(void *pv){
     aos_register_event_filter(EV_WIFI,wifi_cb,NULL);
     hal_wifi_start_firmware_task();
+    g_wifi_fw_started = 1;      /* PM/固件任务只允许启动一次, 运行时进配网不能重复启动 */
     aos_post_event(EV_WIFI,CODE_WIFI_ON_INIT_DONE,0);
     vTaskDelete(NULL);
 }
@@ -461,10 +487,12 @@ void main(void)
     else if (g_cfg.ssid[0] == 0)
         prov_enter();               /* 出厂无 WiFi 配置: 直接进配网(不等 20 秒) */
     else {
-        /* 已配置设备: 只连网不自动进配网。断网时离线时钟继续走(有漂移校准),
-         * 想重配按 5×EN 进配网 —— 避免路由器故障时设备反复自动进配网 */
+        /* 已配置设备: 上电 20s 内连不上 WiFi → 自动进配网(路由器故障/密码
+         * 被改/信号到不了时直接重配); 连上之后运行中断网只走离线时钟
+         * (有漂移校准)不进配网; 5×EN 仍可随时强制重配 */
         xTaskCreate(wifi_entry,"wifi",1024*3,NULL,15,NULL);
         prov_keepalive_start();     /* 稳定运行 3 分钟后清零开机计数(无网兜底) */
+        xTaskCreate(conn_timeout_task, "conn_to", 1024 * 2, NULL, 5, NULL);
     }
 
     uint32_t lt=0,fc=0;

@@ -13,7 +13,7 @@
 
 int  bootcnt_get(void);                 /* 只读当前计数 (0=未初始化) */
 int  bootcnt_inc(void);                 /* 计数+1 并写回, 返回新值; -1=失败 */
-void bootcnt_clear(void);               /* 清零 (配网成功/稳定运行/显示时间时) */
+int  bootcnt_clear(void);               /* 清零 (配网成功/稳定运行/显示时间时); 0=已验证清零 */
 void bootcnt_restore(uint32_t count);   /* 写回指定计数 (出厂重置擦媒体后恢复) */
 
 #endif /* BOOTCNT_H */

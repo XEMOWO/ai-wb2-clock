@@ -49,7 +49,6 @@ extern lv_font_t lv_font_montserrat_36;   /* custom/ 提供的 36px 字体 (AP �
 
 /* ============ 复位计数 (bootcnt 纯 flash 扇区, bfl_main 极早期) ============ */
 #define PROV_NEED_COUNT     5      /* 累计开机次数 */
-#define PROV_TIMEOUT_MS     (10 * 60 * 1000)  /* 配网模式 10 分钟无操作 → 自动退出 */
 #define PROV_KEEPALIVE_MS   (3 * 60 * 1000)   /* 正常稳定运行 3 分钟 → 清零计数 */
 
 #define K_PLAST  "w_plast"   /* 配网保持标志 0/1 */
@@ -103,6 +102,8 @@ int prov_boot_check(void)
 
 int prov_is_active(void) { return g_prov_active; }
 
+static void prov_gen_ap_ssid(void);
+
 /* 运行时进入配网(正常模式超时无网时由 main.c 调用):
  * 与开机进配网的区别: 正常模式的 STA 可能正在自动重连, 先断开并关闭
  * 自动重连, 再切 UI + 启动 AP/captive portal; 置保持标志(重启后继续配网) */
@@ -115,6 +116,7 @@ void prov_enter(void)
     wifi_mgmr_sta_disconnect();
     wifi_mgmr_sta_autoconnect_disable();
     prov_ui_init();
+    prov_gen_ap_ssid();   /* MGMR_DONE 已被 main.c 消费: 主动补 AP 名 + MAC */
     xTaskCreate(prov_start, "prov", 1024 * 4, NULL, 15, NULL);
 }
 
@@ -131,6 +133,7 @@ void prov_enter(void)
 
 static lv_obj_t *p_scr, *p_ap_lbl, *p_state_lbl;
 extern SemaphoreHandle_t lvgl_mutex;    /* main.c 定义 */
+extern int g_wifi_fw_started;           /* main.c 定义: 固件任务是否已启动 */
 static char s_mac_str[18] = "--:--:--:--:--:--";   /* 配网页显示用, AP 启动时填充 */
 
 static void prov_ui_create(void)
@@ -183,7 +186,27 @@ static wifi_interface_t s_ap_if;
 static char s_ap_ssid[33];
 static volatile int s_connecting = 0;   /* 已收到配置, STA 连接中 */
 static volatile int s_conn_fail = 0;    /* STA 连接失败 (手机端 /getStatus 轮询用) */
+static volatile int s_retry_left = 0;   /* STA 连接失败剩余自动重试次数 (saveInfo 时重置) */
 static volatile int s_http_started = 0;
+
+/* STA 连接偶发失败(4way 握手超时/扫描丢 AP)重连即愈; 但 SDK 自动重连在
+ * 单射频 AP+STA 共存的配网模式下会风暴式耗尽描述符, 必须关闭, 由应用层
+ * 按固定节奏有限次重试: 密码错时 2 次共 ~12s 反馈失败, 偶发失败则自动成功 */
+#define PROV_RETRY_MAX  2      /* 最大自动重试次数 */
+#define PROV_RETRY_DLY  6000   /* 重试间隔 ms (过短会与 AP 通路抢描述符) */
+
+static void prov_retry_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(PROV_RETRY_DLY));
+    /* 延迟窗口内可能已 GOT_IP 或用户重新提交: 状态不符则放弃重试 */
+    if (g_prov_active && s_connecting && !s_configured && !s_conn_fail) {
+        printf("[PROV] STA retry connect (%d left)\r\n", s_retry_left);
+        wifi_interface_t iface = wifi_mgmr_sta_enable();
+        wifi_mgmr_sta_connect(iface, g_cfg.ssid, g_cfg.pwd, NULL, NULL, 0, 0);
+    }
+    vTaskDelete(NULL);
+}
 
 static void prov_ap_start(void)
 {
@@ -208,29 +231,37 @@ static void prov_ap_start(void)
     printf("[PROV] AP \"%s\" / 192.168.169.1\r\n", s_ap_ssid);
 }
 
+/* 生成 AP 名 WB2Clock-XXYY + 配网页 MAC 字符串。
+ * 开机进配网时 MGMR_DONE 由 prov_wifi_cb 收到; 正常模式运行时进配网时
+ * (连接超时), MGMR_DONE 已被 main.c 的 wifi_cb 消费, 必须主动补填 */
+static void prov_gen_ap_ssid(void)
+{
+    uint8_t mac[6];
+    char tmp[12];
+    if (wifi_mgmr_sta_mac_get(mac) == 0) {
+        snprintf(tmp, sizeof(tmp), "%02X%02X", mac[4], mac[5]);
+        snprintf(s_mac_str, sizeof(s_mac_str), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    } else {
+        strcpy(tmp, "CONF");
+    }
+    snprintf(s_ap_ssid, sizeof(s_ap_ssid), "WB2Clock-%s", tmp);
+    xSemaphoreTake(lvgl_mutex, portMAX_DELAY);
+    if (p_ap_lbl)
+        lv_label_set_text(p_ap_lbl, s_ap_ssid);
+    xSemaphoreGive(lvgl_mutex);
+}
+
 static void prov_wifi_cb(input_event_t *ev, void *pv)
 {
     switch (ev->code) {
     case CODE_WIFI_ON_INIT_DONE:
         wifi_mgmr_start_background(&s_ap_conf);
         break;
-    case CODE_WIFI_ON_MGMR_DONE: {
-        uint8_t mac[6];
-        char tmp[12];
-        if (wifi_mgmr_sta_mac_get(mac) == 0) {
-            snprintf(tmp, sizeof(tmp), "%02X%02X", mac[4], mac[5]);
-            snprintf(s_mac_str, sizeof(s_mac_str), "%02X:%02X:%02X:%02X:%02X:%02X",
-                     mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-        } else {
-            strcpy(tmp, "CONF");
-        }
-        snprintf(s_ap_ssid, sizeof(s_ap_ssid), "WB2Clock-%s", tmp);
-        xSemaphoreTake(lvgl_mutex, portMAX_DELAY);
-        lv_label_set_text(p_ap_lbl, s_ap_ssid);
-        xSemaphoreGive(lvgl_mutex);
+    case CODE_WIFI_ON_MGMR_DONE:
+        prov_gen_ap_ssid();
         prov_ap_start();
         break;
-    }
     case CODE_WIFI_ON_AP_STARTED:
         printf("[PROV] AP started, HTTP + captive DNS\r\n");
         prov_http_start();
@@ -244,7 +275,10 @@ static void prov_wifi_cb(input_event_t *ev, void *pv)
         printf("[PROV] GOT IP, config OK, rebooting\r\n");
         s_configured = 1;
         s_conn_fail = 0;
-        bootcnt_clear();                    /* 配网完成: 清零计数 */
+        s_connecting = 0;   /* 已连上: 重启前窗口内 WiFi 短暂闪断不再误报配网失败 */
+        if (bootcnt_clear() != 0) {         /* 配网完成: 清零计数 (失败必须 WARN) */
+            printf("[PROV] WARN bootcnt clear failed\r\n");
+        }
         ef_set_and_save_env(K_PLAST, "0");  /* 退出配网模式 */
         prov_ui_status("配网成功, 即将重启!", C_OK);
         vTaskDelay(pdMS_TO_TICKS(8000));    /* 留窗口给手机端 /getStatus 轮询到 ok
@@ -252,14 +286,35 @@ static void prov_wifi_cb(input_event_t *ev, void *pv)
         GLB_SW_POR_Reset();
         break;
     case CODE_WIFI_ON_DISCONNECT:
-        if (s_connecting) {
-            s_connecting = 0;
-            s_conn_fail = 1;                /* 手机端 /getStatus 轮询 → fail */
+        if (s_connecting && !s_configured) {   /* 已配网成功(等重启)时忽略断线 */
+            int sc = 0;
+            wifi_mgmr_status_code_get(&sc);
             wifi_mgmr_sta_autoconnect_disable(); /* 停止自动重连风暴: 否则 WiFi 固件
                                                   * 描述符耗尽 (No enough DESC), AP 数据
                                                   * 通路被堵死, 手机轮询不到失败状态 */
-            printf("[PROV] STA connect failed\r\n");
-            prov_ui_status("连接失败, 请检查密码", C_ERR);
+            printf("[PROV] STA connect failed (code %d)\r\n", sc);
+            /* 密码错误不重试, 立即反馈失败 (重试也没用, 白等 12s):
+             *   sc 8 = WLAN_FW_4WAY_HANDSHAKE_ERROR_PSK_TIMEOUT_FAILURE
+             *          (SDK 状态码串: "Passwd error, 4-way handshake timeout")
+             *   sc 6 = WLAN_FW_DEAUTH_BY_AP_WHEN_NOT_CONNECTION
+             *          (路由器在握手阶段踢掉 STA, 即 802.11 reason 15)
+             * 其余状态码视为偶发失败(路由器不在线/扫描丢 AP/握手被干扰),
+             * 自动重试有限次 */
+            if (sc == 8 || sc == 6) {
+                s_connecting = 0;
+                s_conn_fail = 1;            /* 手机端 /getStatus 轮询 → fail */
+                prov_ui_status("连接失败, 请检查密码", C_ERR);
+            } else if (s_retry_left > 0) {
+                /* 偶发失败自动重试: 期间保持 connecting 状态,
+                 * 手机端继续轮询等待, 重试耗尽仍未成功才报 fail */
+                s_retry_left--;
+                prov_ui_status("连接失败, 正在重连...", C_ACC);
+                xTaskCreate(prov_retry_task, "prov_retry", 1024 * 2, NULL, 10, NULL);
+            } else {
+                s_connecting = 0;
+                s_conn_fail = 1;
+                prov_ui_status("连接失败, 请检查密码", C_ERR);
+            }
         }
         break;
     default:
@@ -267,28 +322,28 @@ static void prov_wifi_cb(input_event_t *ev, void *pv)
     }
 }
 
-/* 配网模式 10 分钟无操作 → 自动退出 (清保持标志 + 软复位回正常模式) */
-static void prov_timeout_task(void *arg)
-{
-    (void)arg;
-    vTaskDelay(pdMS_TO_TICKS(PROV_TIMEOUT_MS));
-    if (!s_configured) {
-        printf("[PROV] provisioning timeout, exit\r\n");
-        ef_set_and_save_env(K_PLAST, "0");
-        GLB_SW_System_Reset();
-    }
-    vTaskDelete(NULL);
-}
-
-/* 配网模式入口 (替代 main.c 的 wifi_entry): 注册事件 + 启动固件任务 */
+/* 配网模式入口 (替代 main.c 的 wifi_entry): 注册事件 + 启动固件任务。
+ * 配网模式永久保持: 不设超时自动退出, 直到配网成功重启
+ * (或 5×EN 强退不适用 —— 配网中无计数; 断电重启后 PLAST=1 恢复配网)
+ *
+ * 开机直进配网(PLAST=1 恢复)时固件任务未启动, 走初始化分支;
+ * 正常模式运行时 45s 超时进配网时, 固件任务/PM 已由 main.c 的
+ * wifi_entry 启动, 重复调用 hal_wifi_start_firmware_task 会触发
+ * bl_pm_init 的 assert(!gp_pm_env) 崩溃 —— 此时直接启 AP */
 void prov_start(void *arg)
 {
     (void)arg;
     aos_register_event_filter(EV_WIFI, prov_wifi_cb, NULL);
     wifi_mgmr_scan_filter_hidden_ssid(0);   /* 不过滤隐藏 SSID: 已配置的隐藏 WiFi 也要能扫到 */
-    hal_wifi_start_firmware_task();
-    xTaskCreate(prov_timeout_task, "prov_to", 512, NULL, 2, NULL);
-    aos_post_event(EV_WIFI, CODE_WIFI_ON_INIT_DONE, 0);
+    if (!g_wifi_fw_started) {
+        g_wifi_fw_started = 1;
+        hal_wifi_start_firmware_task();
+        aos_post_event(EV_WIFI, CODE_WIFI_ON_INIT_DONE, 0);
+    } else {
+        /* 运行时进配网: mgmr 已在运行, MGMR_DONE 不会再发,
+         * prov_enter 已填好 s_ap_ssid, 直接开 AP */
+        prov_ap_start();
+    }
     vTaskDelete(NULL);
 }
 
@@ -442,7 +497,7 @@ static const char PROV_HTML[] =
     "a;\ncolor:#eee;font-size:15px;word-break:break-all}\n#wlist .opt:last-child,#clist"
     " .opt:last-child{border-bottom:0}\n#msg{text-align:center;margin-top:14px;color:#"
     "ffd166;min-height:20px;\nfont-size:14px;word-break:break-all}\n.bars{display:inline-flex;align-items:flex-end;gap:1px;margin-right:6px;vertical-align:middle}\n.bars i{width:4px;height:15px;background:currentColor;border-radius:1px}\n.bars i:nth-child(1){height:5px}\n.bars i:nth-child(2){height:9px}\n.bars i:nth-child(3){height:12px}\n.bars i:nth-child(4){height:15px}\n.bars.s4{color:#4caf50}\n.bars.s3{color:#ffd166}\n.bars.s2{color:#ffa94d}\n.bars.s1{color:#9aa0b4}\n</style></head><bod"
-    "y>\n<div style=\"text-align:center;margin:6px 0 2px\"><img src=\"data:image/png;base64," PROV_LOGO_B64 "\" style=\"height:40px\"></div>\n<h1>WB2 Clock &mdash; 配网</h1>\n<p>选择路由器WiFi, 输入密码后连接。</p>\n<label>路由器WiFi</labe"
+    "y>\n<script>setTimeout(function(){try{if(typeof scan!=='function'){var n=(sessionStorage.pv_r|0)+1;sessionStorage.pv_r=n;if(n<=5)location.reload()}}catch(e){}},2500)</script>\n<div style=\"text-align:center;margin:6px 0 2px\"><img src=\"data:image/png;base64," PROV_LOGO_B64 "\" style=\"height:40px\"></div>\n<h1>WB2 Clock &mdash; 配网</h1>\n<p>选择路由器WiFi, 输入密码后连接。</p>\n<label>路由器WiFi</labe"
     "l>\n<div class=\"row\"><input id=\"ssid\" placeholder=\"输入或选择WiFi名\" autocomplete=\"off\""
     ">\n<button onclick=\"toggleList()\">&#9660;</button>\n<button onclick=\"scan()\">扫描</b"
     "utton></div>\n<div id=\"wlist\"></div>\n<label>密码</label>\n<div class=\"row\"><input id=\"pwd\" type=\"password"
@@ -504,26 +559,29 @@ static const char PROV_HTML[] =
     "(){var s=document.getElementById('ssid').value;\nvar p=document.getElementById('p"
     "wd').value;\nvar ce=document.getElementById('city');var c=ce?ce.value:'';\nif(!s){document.getElem"
     "entById('msg').textContent='请输入WiFi名';return}\ndocument.getElementById('btnSave').disabled=true;\ndocument.getElementById('msg').tex"
-    "tContent='保存中...';\nvar body={NEWORK:{Network:s,Password:p}};\nif(c)body.CITY=c;\n"
-    "var ctl2=new AbortController();\nvar tm2=setTimeout(function(){ctl2.abort()},8000);\nf"
+    "tContent='正在保存并连接 WiFi, 约需10秒...';\nvar body={NEWORK:{Network:s,Password:p}};\nif(c)body.CITY=c;\n"
+    "var ctl2=new AbortController();\nvar tm2=setTimeout(function(){ctl2.abort()},12000);\nf"
     "etch('/saveInfo',{method:'POST',headers:{'Content-Type':'application/json'},\n"
     "signal:ctl2.signal,body:JSON.stringify(body)}).then(function(r){\nreturn r.json()}).then(function(j){\n"
-    "clearTimeout(tm2);\nif(j.status==='ok'){\ndocument.getElementById('msg').textContent='已保存! 设备连接中...';\n"
+    "clearTimeout(tm2);\nif(j.status==='ok'){\ndocument.getElementById('msg').textContent='✅ 已保存! 正在连接 WiFi...';\n"
     "pollStatus()\n}else{document.getElementById('btnSave').disabled=false;\ndocument.getElementById('msg').textContent='错误: '+j.error}\n"
-    "}).catch(function(){\nclearTimeout(tm2);\ndocument.getElementById('btnSave').disabled=false;\ndocument.getElementById('msg').textContent='出错,"
-    " 请重试'})}\nfunction pollStatus(){\nvar fails=0;\nvar t=setInterval(function(){\n"
-    "var ctl=new AbortController();\nvar tm=setTimeout(function(){ctl.abort()},1500);\n"
+    "}).catch(function(){\nclearTimeout(tm2);\ndocument.getElementById('msg').textContent='通信中断, 设备可能已保存, 正在重启...';\npollStatus()})}\nvar pGen=0;\nfunction pollStatus(){\nvar fails=0;\nvar myGen=++pGen;\n(function poll(){\n"
+    "var ctl=new AbortController();\nvar tm=setTimeout(function(){ctl.abort()},4000);\n"
     "fetch('/getStatus',{signal:ctl.signal})\n.then(function(r){return r.json()}).then(function(j){\n"
-    "clearTimeout(tm);\nif(j.status==='ok'){\nclearInterval(t);\n"
+    "clearTimeout(tm);\nfails=0;\nif(j.status==='ok'){\n"
     "document.getElementById('msg').textContent='✅ 配网成功! 设备正在重启...';\n"
     "setTimeout(function(){window.location.href='http://connectivitycheck.gstatic.com/generate_204'},1200)\n"
-    "}else if(j.status==='fail'){\nclearInterval(t);\n"
+    "}else if(j.status==='fail'){\n/* 设备明确回报失败(密码错等): 显示失败但继续轮询, 设备恢复或重新提交后自动翻成成功 */\n"
     "document.getElementById('btnSave').disabled=false;\n"
-    "document.getElementById('msg').textContent='连接失败, 请检查密码后重试'\n"
-    "}else{fails=0}\n}).catch(function(e){\nclearTimeout(tm);\n"
-    "fails++;\nif(fails>=4){clearInterval(t);\n"
-    "document.getElementById('msg').textContent='✅ 配网成功! 设备正在重启...'}\n"
-    "})\n},800)}\nfunction togglePwd(){var p=document.getElementById('pwd');p.type=p.type==='password'?'text':'password'}\nwindow.onload=function(){};\n</script>\n<div style=\"text-align:center;color:#5a5a7a;font-size:11px;margin-top:16px\">xemowo &middot; v{{VER}} &middot; {{MAC}}</div>\n</body></html>";
+    "document.getElementById('msg').textContent='连接失败, 请检查 WiFi 名和密码';\nif(myGen==pGen)setTimeout(poll,1000)\n"
+    "}else{\ndocument.getElementById('msg').textContent='正在连接 WiFi, 请稍候...';\nif(myGen==pGen)setTimeout(poll,1000)\n"
+    "}\n}).catch(function(e){\n/* 请求超时或连不上: 设备写flash/扫WiFi时 AP 会短暂无响应, 不算重启。\n配网 AP 永不自动关闭 → 长时间完全连不上 = 设备已重启 = 成功, 绝不是密码错 */\nclearTimeout(tm);\n"
+    "fails++;\nif(!navigator.onLine){\ndocument.getElementById('msg').textContent='✅ 配网成功! 设备正在重启...'\n"
+    "}else if(fails>=25){\ndocument.getElementById('msg').textContent='✅ 配网成功! 设备已重启'\n"
+    "}else if(fails>=10){\ndocument.getElementById('msg').textContent='设备重启中, 请稍候...'\n"
+    "}else{\ndocument.getElementById('msg').textContent='正在连接 WiFi...'\n}\nif(myGen==pGen)setTimeout(poll,1000)\n"
+    "})\n})()\n}"
+    "function togglePwd(){var p=document.getElementById('pwd');p.type=p.type==='password'?'text':'password'}\nwindow.onload=function(){};\n</script>\n<div style=\"text-align:center;color:#5a5a7a;font-size:11px;margin-top:16px\">xemowo &middot; v{{VER}} &middot; {{MAC}}</div>\n</body></html>";
 
 #define REQ_BUF_SZ 4096
 
@@ -536,6 +594,7 @@ typedef struct {
 
 static prov_scan_ctx_t s_scan;
 static volatile int s_scanning = 0;
+static SemaphoreHandle_t s_scan_sem = NULL;   /* 扫描完成信号 (saveInfo 信道匹配等待用) */
 
 static int ssid_in_list(const char *ssid)
 {
@@ -574,6 +633,9 @@ static void scan_done_cb(void *data, void *param)
     wifi_mgmr_scan_ap_all(NULL, NULL, scan_item_cb);
     printf("[PROV] scan done, %d APs\r\n", s_scan.count);
     s_scanning = 0;
+    if (s_scan_sem) {
+        xSemaphoreGive(s_scan_sem);     /* 唤醒等待扫描结果的任务 (如有) */
+    }
 }
 
 static void prov_scan_refresh(void)
@@ -592,6 +654,41 @@ static void prov_scan_refresh(void)
         chans[i] = (uint16_t)(i + 1);
     }
     wifi_mgmr_scan_adv(NULL, scan_done_cb, chans, 13, zbssid, NULL, 1 /*SCAN_ACTIVE*/, 80000);
+}
+
+/* 等待一次扫描完成 (结果在 s_scan): 没有在扫则自己发起, 最多等 ~4s。
+ * 返回 0=已拿到最新扫描结果; -1=超时/信号量创建失败 (调用方按原信道连接) */
+static int prov_scan_wait(void)
+{
+    if (!s_scan_sem) {
+        s_scan_sem = xSemaphoreCreateBinary();
+        if (!s_scan_sem) {
+            return -1;
+        }
+    }
+    xSemaphoreTake(s_scan_sem, 0);          /* 清掉遗留信号量 */
+    if (!s_scanning) {
+        prov_scan_refresh();
+    }
+    if (s_scanning && xSemaphoreTake(s_scan_sem, pdMS_TO_TICKS(4000)) != pdTRUE) {
+        return -1;
+    }
+    return 0;
+}
+
+/* 在最近一次扫描结果里找目标 SSID 的信道, 0=未找到/无结果 */
+static int prov_scan_match_channel(const char *ssid)
+{
+    int i;
+    if (prov_scan_wait() != 0) {
+        return 0;
+    }
+    for (i = 0; i < s_scan.count; i++) {
+        if (strcmp(s_scan.ssids[i], ssid) == 0) {
+            return s_scan.chans[i];
+        }
+    }
+    return 0;
 }
 
 static const char hdr_html[] =
@@ -789,13 +886,34 @@ static void handle_save(struct netconn *conn, const char *body)
     if (cfg_save(&g_cfg) == 0) {
         s_connecting = 1;
         s_conn_fail = 0;                    /* 重新开始连接: 清除上次失败状态 */
+        s_retry_left = PROV_RETRY_MAX;      /* 重置自动重试计数 */
         wifi_mgmr_sta_autoconnect_enable(); /* 恢复 (上次连接失败时已关闭) */
-        prov_ui_status("已收到配置, 正在连接...", C_ACC);
+        prov_ui_status("已收到! 正在连接 WiFi, 即将重启", C_ACC);
         snprintf(resp, sizeof(resp), "{\"status\":\"ok\"}");
         /* 必须先发响应再启 STA 连接: 连接过程 WiFi 固件忙于关联路由器,
          * AP 数据通路会中断, 响应后置会丢失 → 手机一直"保存中"然后超时 */
         send_raw(conn, hdr_json, sizeof(hdr_json) - 1);
         send_raw(conn, resp, strlen(resp));
+
+        /* 单射频 (AP+STA 共用一块射频): AP 与 STA 必须同信道, 否则路由器在
+         * DHCP 开始的瞬间就把 STA 踢掉 (日志: Deauth/Disassociate by AP)。
+         * 先扫到目标 WiFi 所在信道, 把 AP 切过去再连 STA —— 同信道时 (如
+         * FAE@Seahi 恰好在 AP 原 ch6) 一次成功, 跨信道必被踢。
+         * CSA 切换时手机自动跟随到新信道 */
+        {
+            int tch = prov_scan_match_channel(g_cfg.ssid);
+            if (tch >= 1 && tch <= 13) {
+                if (tch != 6) {     /* AP 默认 ch6 (prov_ap_start) */
+                    wifi_mgmr_ap_chan_switch(&s_ap_if, tch, 0);
+                    vTaskDelay(pdMS_TO_TICKS(150));  /* 等 mgmr 完成切换再启 STA */
+                    printf("[PROV] AP chan -> %d (match %s)\r\n", tch, g_cfg.ssid);
+                } else {
+                    printf("[PROV] target on ch6, AP already there\r\n");
+                }
+            } else {
+                printf("[PROV] target ch unknown, keep AP ch6\r\n");
+            }
+        }
         wifi_interface_t iface = wifi_mgmr_sta_enable();
         wifi_mgmr_sta_connect(iface, g_cfg.ssid, g_cfg.pwd, NULL, NULL, 0, 0);
     } else {

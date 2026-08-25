@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <bl_flash.h>
+#include <FreeRTOS.h>
+#include <task.h>
 #include "bootcnt.h"
 
 /* 计数器扇区绝对地址: 分区表 media=0x1A2000, 尺寸 0x47000 (290KB) */
@@ -42,9 +44,29 @@ int bootcnt_get(void)
     return (int)count;
 }
 
-void bootcnt_clear(void)
+int bootcnt_clear(void)
 {
-    bl_flash_erase(BOOTCNT_ADDR, BOOTCNT_SZ);
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        if (bl_flash_erase(BOOTCNT_ADDR, BOOTCNT_SZ) != 0) {
+            continue;
+        }
+        if (bootcnt_get() == 0) {
+            return 0;               /* 已清零并读回验证 */
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    /* erase 反复失败 (实测配网 GOT_IP 时刻 WiFi 双活时发生): NOR flash
+     * 编程只能 1→0, 不清除 magic 直接写 0 也能清零 count —— magic 被擦掉
+     * 时读侧视为 0, magic 还在时 count=0, 两路都保证计数归零 */
+    {
+        uint8_t z[4] = {0};
+        if (bl_flash_write(BOOTCNT_ADDR + 4, z, sizeof(z)) != 0) {
+            return -1;
+        }
+    }
+    return (bootcnt_get() == 0) ? 0 : -1;
 }
 
 void bootcnt_restore(uint32_t count)
