@@ -1,5 +1,5 @@
 /**
- * @brief WB2-clock — ST7789V 172x320 + LVGL + WiFi + SNTP 时间
+ * @brief AiPi-Clock-Mini — ST7789V 172x320 + LVGL + WiFi + SNTP 时间
  */
 #include <stdio.h>
 #include <string.h>
@@ -35,6 +35,7 @@
 #include "boot_builtin.h" /* 出厂内置开机图(未上传时默认显示) */
 #include "provision.h"  /* 5×EN复位配网模式 */
 #include "bootcnt.h"    /* 上电第一时间开机计数 (bfl_main 极早期已完成) */
+#include "version.h"    /* 产品名/版本号/编译时间 (上电横幅) */
 
 #define W  320
 #define H  220
@@ -151,11 +152,8 @@ static void boot_logo_show(void)
     hosal_gpio_output_set(&cs, 1);
     vTaskDelay(pdMS_TO_TICKS(2000));
 }
-/* 出厂重置标记: 版本号变化时, 新固件首次启动清空全部旧设置+媒体分区
- * (相当于全新出厂设备, 用户无需上位机)。之后重刷同版本不再清。
- * 版本号用编译时间戳自动生成: 每次重新编译烧录, 首次开机自动恢复出厂
- * (进配网), 配网成功后的重启/断电(固件未变)不受影响。 */
-#define FW_VER "dev-" __DATE__ "-" __TIME__
+/* 出厂重置标记 (version.h FW_RESET_MARK): 每次重新编译烧录, 首次开机
+ * 自动清空旧设置+媒体分区恢复出厂 (进配网), 之后重刷同版本不再清。 */
 
 gg_ui_t guider_ui;
 SemaphoreHandle_t lvgl_mutex;   /* weather.c 共享 */
@@ -201,7 +199,7 @@ static void lcd_init(void)
 static void factory_reset_if_new(void)
 {
     const char *ver = ef_get_env("w_fwver");
-    if (ver != NULL && strcmp(ver, FW_VER) == 0) return;
+    if (ver != NULL && strcmp(ver, FW_RESET_MARK) == 0) return;
 
     static const char * const keys[] = {
         "w_ssid","w_pwd","w_city","w_pc_ip","w_mon","w_wxon",
@@ -215,7 +213,7 @@ static void factory_reset_if_new(void)
     int boot_cnt = bootcnt_get();           /* 擦媒体前读回开机计数 */
     for (unsigned i = 0; i < sizeof(keys)/sizeof(keys[0]); i++)
         ef_del_env(keys[i]);
-    ef_set_and_save_env("w_fwver", FW_VER);
+    ef_set_and_save_env("w_fwver", FW_RESET_MARK);
 
     bl_mtd_handle_t h = NULL;
     if (bl_mtd_open("media", &h, BL_MTD_OPEN_FLAG_NONE) == 0) {
@@ -223,7 +221,7 @@ static void factory_reset_if_new(void)
         bl_mtd_close(h);
     }
     if (boot_cnt > 0) bootcnt_restore((uint32_t)boot_cnt);  /* 恢复计数 */
-    printf("[CFG] factory reset done (fw=%s)\r\n", FW_VER);
+    printf("[CFG] factory reset done (fw=%s)\r\n", FW_RESET_MARK);
 }
 
 /* ===== Claude Code 状态灯 =====
@@ -408,11 +406,47 @@ static void wifi_entry(void *pv){
     vTaskDelete(NULL);
 }
 
+/* ===== 上电横幅: 产品名 + 版本 + 编译时间 + git + MAC + 固件大小 + 作者 =====
+ * MAC 从 efuse/flash 读取(与配网页同源), 未烧录时回退默认值
+ * 固件大小: 链接脚本 PROVIDE 符号 _fw_size (flash 加载区总长, 实测=bin 大小) */
+extern uint32_t _fw_size;
+#define FW_PART_SIZE 0x160000u /* FW 分区上限, 见 partition_cfg_2M.toml (1408 KiB) */
+
+static void boot_banner_show(void)
+{
+    uint8_t mac[6];
+    char mac_str[18] = "--:--:--:--:--:--";
+    unsigned long fw_size;
+
+    if (wifi_mgmr_sta_mac_get(mac) == 0)
+        snprintf(mac_str, sizeof(mac_str), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+
+    fw_size = (unsigned long)&_fw_size;
+
+    /* 横幅: 上下各一行分隔线, 中间为产品/版本信息 (无图标) */
+    printf("========================================\r\n");
+    printf("  %s\r\n", PRODUCT_NAME);
+    printf("  FW %s  (build %s %s)\r\n", FW_VER_STR, FW_BUILD_DATE, FW_BUILD_TIME);
+    printf("  git: %s (%s%s)\r\n", FW_GIT_HASH, FW_GIT_BRANCH,
+           FW_GIT_DIRTY ? " +dirty" : "");
+    printf("  MAC: %s\r\n", mac_str);
+    printf("  CPU: %uMHz  heap %lu B\r\n",
+           (unsigned)(BL_RD_WORD(0x4000F108) / 1000000),
+           (unsigned long)xPortGetFreeHeapSize());
+    printf("  fw: %lu KiB / 1408 KiB\r\n", fw_size >> 10);
+    printf("  boot: %u / 5\r\n", (unsigned)bootcnt_get());
+    printf("  ef: EasyFlash %s\r\n", EF_SW_VERSION);
+    printf("  by xemowo (xemowo@qq.com)\r\n");
+    printf("========================================\r\n");
+}
+
 void main(void)
 {
     lvgl_mutex = xSemaphoreCreateMutex();
     bl_sys_init();
-    printf("TEST4 start, heap=%lu\r\n",(unsigned long)xPortGetFreeHeapSize());
+
+    boot_banner_show();
 
     /* 开机计数已在 bfl_main 极早期完成 (bootcnt.c app_boot_early, "Booting"
      * 横幅之前, 连续按 EN 每下都立刻计入, 不被任何初始化挡住);
@@ -424,7 +458,6 @@ void main(void)
     lcd_init();
     boot_logo_show();       /* 有开机图: 上电显示 2 秒, 然后正常初始化 */
     printf("LCD ok, heap=%lu\r\n",(unsigned long)xPortGetFreeHeapSize());
-    printf("CPU clock=%uMHz\r\n", (unsigned)(BL_RD_WORD(0x4000F108) / 1000000));
 
     lv_init();
     static lv_disp_draw_buf_t dbuf;

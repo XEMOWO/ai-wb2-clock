@@ -5,14 +5,13 @@
  *   - 开机计数存媒体分区独立扇区 (bootcnt.c), 由 SDK bfl_main 在串口
  *     初始化后、"Booting" 横幅前调用 app_boot_early 完成 —— 上电第一时间
  *     计数, 连续快速按 EN 5 次 → 进入配网模式
- *   - 配网模式: 软AP "WB2Clock-XXXX" + DNS 重定向 + HTTP 配网页
+ *   - 配网模式: 软AP "Clock-Mini-XXXX" + DNS 重定向 + HTTP 配网页
  *   - 配网成功 → 写 easyflash 配置 → POR 复位 (同时清计数) → 正常模式
  */
 #ifndef PROVISION_H
 #define PROVISION_H
 
-/* 产品固件版本(配网页显示; 每次发版递增) */
-#define FW_VER_STR "0.0.2"   /* 版本号 (页面模板 v{{VER}} 自带 v 前缀) */
+#include "version.h"   /* 产品名/版本号 (配网页 v{{VER}} 自带 v 前缀) */
 
 int prov_boot_check(void);      /* main 上电第一时间调用: 计数/保持判断, 返回 1=配网模式 */
 int prov_is_active(void);       /* 当前是否配网模式 */

@@ -22,9 +22,10 @@
 #include "cfg_store.h"
 #include "custom.h"     /* wx_city_search */
 #include "img_upload.h" /* 图片上传 → media 分区 */
+#include "version.h"    /* 产品名/版本号 (#XVER 响应) */
 
 #define XCMD_LINE_MAX 2048   /* 图片块 ≤1000B(hex 2000 字符 + 帧头), 行缓冲需容纳 */
-#define FW_VER "WB2-clock 1.0"
+#define FW_VER PRODUCT_NAME " " FW_VER_STR   /* #XVER: "AiPi-Clock-Mini 1.0.0" */
 
 extern SemaphoreHandle_t lvgl_mutex;   /* main.c 定义 */
 extern int g_wall_vis;                 /* main.c 定义: 壁纸模式标志 */

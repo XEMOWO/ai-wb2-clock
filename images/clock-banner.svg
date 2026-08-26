@@ -39,7 +39,7 @@
   </g>
 
   <!-- title -->
-  <text x="600" y="105" font-size="76" font-weight="800" fill="url(#titleGrad)" text-anchor="middle">WB2-clock</text>
+  <text x="600" y="105" font-size="60" font-weight="800" fill="url(#titleGrad)" text-anchor="middle">AiPi-Clock-Mini</text>
   <text x="600" y="158" font-size="26" fill="#94a3b8" text-anchor="middle">Ai-WB2 桌面时钟 · Desktop Clock</text>
 
   <!-- product photo -->
@@ -51,7 +51,7 @@
   <!-- feature chips -->
   <g>
     <rect x="720" y="210" width="290" height="44" rx="22" fill="url(#chipGrad)" stroke="#334155"/>
-    <text x="865" y="238" font-size="18" fill="#e2e8f0" text-anchor="middle">RISC-V 240MHz · BL602</text>
+    <text x="865" y="238" font-size="18" fill="#e2e8f0" text-anchor="middle">RISC-V · BL602</text>
 
     <rect x="720" y="268" width="320" height="44" rx="22" fill="url(#chipGrad)" stroke="#334155"/>
     <text x="880" y="296" font-size="18" fill="#e2e8f0" text-anchor="middle">ST7789 172×320 全彩屏</text>

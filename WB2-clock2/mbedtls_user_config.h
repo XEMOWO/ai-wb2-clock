@@ -1,5 +1,5 @@
 /**
- * @file mbedtls_user_config.h — WB2-clock 项目级 mbedtls 覆盖
+ * @file mbedtls_user_config.h — AiPi-Clock-Mini 项目级 mbedtls 覆盖
  *
  * 通过顶层 Makefile 的 EXTRA_CFLAGS 传入
  *   -D MBEDTLS_USER_CONFIG_FILE="mbedtls_user_config.h"

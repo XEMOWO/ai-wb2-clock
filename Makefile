@@ -39,5 +39,15 @@ INCLUDE_COMPONENTS += $(PROJECT_NAME)
 EXTRA_CFLAGS += -D MBEDTLS_USER_CONFIG_FILE=\"mbedtls_user_config.h\"
 # NTP 重同步周期: 默认 1 小时 → 60 秒(离线走时校准需要较密的对时点)
 EXTRA_CFLAGS += -D SNTP_UPDATE_DELAY=60000
+# 上电不打印 SDK 启动信息: blog INFO + bfl_main puts + boot2 分区表 + easyflash INFO。
+# 有用的信息(版本/boot 计数等)已挪进 main.c 的 boot_banner_show()。
+EXTRA_CFLAGS += -D SYS_BOOT_LOG_DISABLE
+
+# 上电横幅 git 信息(编译期注入; 非 git 树时回退 unknown):
+#   FW_GIT_HASH=短哈希  FW_GIT_BRANCH=分支名  FW_GIT_DIRTY=0/1(工作区有无改动)
+FW_GIT_HASH   := $(shell git -C $(PROJECT_PATH) rev-parse --short HEAD 2>/dev/null || echo unknown)
+FW_GIT_BRANCH := $(shell git -C $(PROJECT_PATH) rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)
+FW_GIT_DIRTY  := $(shell git -C $(PROJECT_PATH) diff --quiet 2>/dev/null; echo $$?)
+EXTRA_CFLAGS += -D FW_GIT_HASH=\"$(FW_GIT_HASH)\" -D FW_GIT_BRANCH=\"$(FW_GIT_BRANCH)\" -D FW_GIT_DIRTY=$(FW_GIT_DIRTY)
 
 include $(BL60X_SDK_PATH)/make_scripts_riscv/project.mk

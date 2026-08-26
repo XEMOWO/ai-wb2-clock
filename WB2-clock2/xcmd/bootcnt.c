@@ -109,5 +109,6 @@ int g_boot_count = -1;   /* -1 = 未计数; main 里兜底重试 */
 void app_boot_early(void)
 {
     g_boot_count = bootcnt_inc();
-    printf("[PROV] early boot count=%d\r\n", g_boot_count);
+    /* WB2-clock2: 打印并入横幅 (boot: %u / 5), 这里只保留计数 */
+    /* printf("[PROV] early boot count=%d\r\n", g_boot_count); */
 }
