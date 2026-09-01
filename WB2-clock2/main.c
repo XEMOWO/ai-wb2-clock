@@ -131,6 +131,7 @@ static void conn_timeout_task(void *arg);
 int  g_ntp_done = 0;            /* NTP 首次对时完成: boot 屏等待联网结束, 直接跳真实时间 */
 static int g_wifi_fail = 0;     /* 收到过 WiFi 断开事件(底部状态小字显示"连接失败") */
 static volatile int g_got_ip=0; /* 上电后是否连上过 WiFi (连接超时判定用) */
+static volatile int g_force_full=0; /* 兜底超时(8s/45s): 强制进度条爬满 100% 才退出 */
 
 static lv_obj_t *g_boot_scr;            /* 开机启动屏(logo + 连接进度条) */
 static lv_obj_t *g_boot_bar;            /* 连接进度条(时钟蓝 0x2196f3 填充) */
@@ -169,14 +170,14 @@ static void boot_st_update(void)
     /* 进度条动画: 从 1% 平滑递增到 100%, 前段快、末段慢 ——
      * 连接 WiFi 中: 中速爬向 60% (0.4%/20ms ≈ 20%/s);
      * 已连等 NTP: 快速爬向 92% (1.2%/20ms ≈ 60%/s);
-     * NTP 对时完成: 快补到 92%, 最后 92→100 慢速磨满 (0.2%/20ms ≈ 10%/s),
-     * 满格后 boot_logo_wait 才退出跳时间。
+     * 对时完成/兜底超时: 快补到 92%, 最后 92→100 慢速磨满 (0.2%/20ms ≈ 10%/s),
+     * 满格后 boot_logo_wait 才允许退出 —— 任何路径都必须 100% 才跳转。
      * val 用 0.1% 精度避免 20ms 一档的舍入感。 */
     static int val = 10;            /* 1% 起步 */
     if (!g_boot_bar) return;
     int cap, step;
-    if (g_ntp_done) {
-        /* 对时完成: 快补到 92%, 最后一小段 (92→100) 慢速磨满 (满格后退出) */
+    if (g_ntp_done || prov_is_active() || g_force_full) {
+        /* 对时完成 / 运行时进配网 / 兜底超时: 强制补满 */
         if (val < 920) { cap = 920; step = 40; }
         else           { cap = 1000; step = 2; }
     } else if (g_got_ip) {
@@ -204,14 +205,18 @@ static void boot_logo_wait(void)
         if (g_boot_bar && lv_bar_get_value(g_boot_bar) >= 100) bar_full = 1;
         xSemaphoreGive(lvgl_mutex);
         uint32_t t = lv_tick_get();
-        if (prov_is_active()) {                     /* 配网模式: logo 停 2 秒 */
-            if (t - t0 >= 2000) break;
+        if (prov_is_active()) {
+            /* 上电配网模式(无进度条): logo 停 2 秒;
+             * 运行时进配网(45s 超时): 进度条爬满后才退出进配网页 */
+            if (!g_boot_bar) { if (t - t0 >= 2000) break; }
+            else if (bar_full) break;
         } else if (g_cfg.ssid[0] == 0) {            /* 出厂无配置: 2 秒后进配网 */
             if (t - t0 >= 2000) break;
         } else {                                    /* 正常模式: 等联网完成 */
-            if (g_ntp_done && bar_full) break;      /* 对时完成 + 进度条走满: 跳时间 */
+            if (g_ntp_done && bar_full) break;      /* 对时完成 + 进度条满格: 跳时间 */
             if (!got_ip_t && g_got_ip) got_ip_t = t;
-            if (got_ip_t && t - got_ip_t > 8000) break; /* 已连但 NTP 8s 未对时: 兜底 */
+            /* 已连但 NTP 8s 未对时: 强制爬满 100% 后再退出 */
+            if (got_ip_t && t - got_ip_t > 8000) g_force_full = 1;
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
@@ -254,20 +259,20 @@ static void boot_logo_show(void)
 
     /* 连接进度条(无文字): 仅正常联网模式显示 —— 配网模式(5 次 EN)和
      * 出厂无配置(烧录后首次开机, 2 秒后进配网页)的 logo 都保持干净
-     * (纯 logo); 位置原状态小字处 (16,150), 高 10, 可视区 0~189 内;
+     * (纯 logo); 位置原状态小字处 (16,150), 高 6 细条, 可视区 0~189 内;
      * 轨道深色底 + 指示器填充时钟蓝 0x2196f3(主界面时钟同色) */
     g_boot_bar = NULL;
     if (!prov_is_active() && g_cfg.ssid[0] != 0) {
         g_boot_bar = lv_bar_create(g_boot_scr);
-        lv_obj_set_size(g_boot_bar, 288, 10);
+        lv_obj_set_size(g_boot_bar, 288, 6);
         lv_obj_set_pos(g_boot_bar, 16, 150);
         lv_obj_set_style_bg_color(g_boot_bar, lv_color_hex(0x1E2338), 0);
         lv_obj_set_style_bg_opa(g_boot_bar, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(g_boot_bar, 0, 0);
-        lv_obj_set_style_radius(g_boot_bar, 4, 0);
+        lv_obj_set_style_radius(g_boot_bar, 3, 0);
         lv_obj_set_style_bg_color(g_boot_bar, lv_color_hex(0x2196f3), LV_PART_INDICATOR);
         lv_obj_set_style_bg_opa(g_boot_bar, LV_OPA_COVER, LV_PART_INDICATOR);
-        lv_obj_set_style_radius(g_boot_bar, 4, LV_PART_INDICATOR);
+        lv_obj_set_style_radius(g_boot_bar, 3, LV_PART_INDICATOR);
         lv_bar_set_range(g_boot_bar, 0, 100);
         lv_bar_set_value(g_boot_bar, 1, LV_ANIM_OFF);   /* 初始 1%, 循环内递增 */
     }
