@@ -135,6 +135,7 @@ static volatile int g_got_ip=0; /* 上电后是否连上过 WiFi (连接超时�
 extern const lv_font_t lv_font_cn18;    /* 18px 中文字库 (boot 状态小字, 配网页同款) */
 static lv_obj_t *g_boot_scr;            /* 开机启动屏(logo + 底部状态小字) */
 static lv_obj_t *g_boot_st;
+static lv_obj_t *g_boot_bar;            /* 连接进度条(时钟蓝 0x2196f3 填充) */
 static lv_img_dsc_t g_boot_img_dsc;
 
 /* ---- 全局状态(boot 启动屏与主循环共用, 定义在 boot_logo_show 之前) ---- */
@@ -182,6 +183,15 @@ static void boot_st_update(void)
     if (s != prev) {            /* 常量字符串地址稳定: 仅变化时重绘 */
         prev = s;
         lv_label_set_text(g_boot_st, s);
+    }
+    /* 进度条与连接阶段同步: 配网 20% / 连 WiFi 40% / 等 NTP 80% / 完成 100%
+     * (值相同则 lv_bar 不重绘, 无开销) */
+    if (g_boot_bar) {
+        int v = 100;
+        if (prov_is_active() || g_cfg.ssid[0] == 0)      v = 20;
+        else if (!g_got_ip)                              v = 40;
+        else if (!g_ntp_done)                            v = 80;
+        lv_bar_set_value(g_boot_bar, v, LV_ANIM_ON);
     }
 }
 static void boot_logo_wait(void)
@@ -251,6 +261,21 @@ static void boot_logo_show(void)
     lv_obj_set_width(g_boot_st, 288);
     lv_label_set_text(g_boot_st, "正在连接 WiFi...");
     lv_obj_align(g_boot_st, LV_ALIGN_TOP_LEFT, 16, 150);
+
+    /* 连接进度条: 状态小字下方 (16,176), 高 8, 可视区 0~189 内;
+     * 轨道深色底 + 指示器填充时钟蓝 0x2196f3(主界面时钟同色) */
+    g_boot_bar = lv_bar_create(g_boot_scr);
+    lv_obj_set_size(g_boot_bar, 288, 8);
+    lv_obj_set_pos(g_boot_bar, 16, 176);
+    lv_obj_set_style_bg_color(g_boot_bar, lv_color_hex(0x1E2338), 0);
+    lv_obj_set_style_bg_opa(g_boot_bar, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(g_boot_bar, 0, 0);
+    lv_obj_set_style_radius(g_boot_bar, 4, 0);
+    lv_obj_set_style_bg_color(g_boot_bar, lv_color_hex(0x2196f3), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(g_boot_bar, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(g_boot_bar, 4, LV_PART_INDICATOR);
+    lv_bar_set_range(g_boot_bar, 0, 100);
+    lv_bar_set_value(g_boot_bar, 40, LV_ANIM_OFF);   /* 初始: 连接中 */
 
     lv_scr_load(g_boot_scr);
     lv_timer_handler();         /* 渲染 logo 首帧: 完整上屏后再启 WiFi, 无 SPI 抢占 */
