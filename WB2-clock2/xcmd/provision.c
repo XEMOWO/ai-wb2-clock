@@ -1124,11 +1124,15 @@ void prov_http_start(void)
     xTaskCreate(http_server_worker, "prov_http", 2048, NULL, 12, NULL);
 }
 
-/* 配网 UI 初始化: main() 在 LVGL 就绪后调用 (创建界面并切换到配网屏) */
+/* 配网 UI 初始化: main() 在 LVGL 就绪后调用 (创建界面并切换到配网屏)。
+ * 幂等: conn_timeout_task(45s) 可能在 boot 启动屏等待期间已触发 prov_enter
+ * (内部已调用本函数切屏), main 分支再次调用时直接跳过, 避免重复创建 */
 void prov_ui_init(void)
 {
     xSemaphoreTake(lvgl_mutex, portMAX_DELAY);
-    prov_ui_create();
-    lv_scr_load(p_scr);
+    if (lv_scr_act() != p_scr) {
+        prov_ui_create();
+        lv_scr_load(p_scr);
+    }
     xSemaphoreGive(lvgl_mutex);
 }

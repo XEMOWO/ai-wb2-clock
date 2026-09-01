@@ -126,6 +126,24 @@ static void tick_cb(void *arg){ lv_tick_inc(1); }
  * lwIP), 本函数只负责正常模式下的 STA 连接任务。 */
 static void wifi_entry(void *pv);
 static void conn_timeout_task(void *arg);
+
+/* ---- boot 启动屏共用状态(定义在 boot_logo_show 之前, 供其引用) ---- */
+int  g_ntp_done = 0;            /* NTP 首次对时完成: boot 屏等待联网结束, 直接跳真实时间 */
+static int g_wifi_fail = 0;     /* 收到过 WiFi 断开事件(底部状态小字显示"连接失败") */
+static volatile int g_got_ip=0; /* 上电后是否连上过 WiFi (连接超时判定用) */
+
+extern const lv_font_t lv_font_cn18;    /* 18px 中文字库 (boot 状态小字, 配网页同款) */
+static lv_obj_t *g_boot_scr;            /* 开机启动屏(logo + 底部状态小字) */
+static lv_obj_t *g_boot_st;
+static lv_img_dsc_t g_boot_img_dsc;
+
+/* ---- 全局状态(boot 启动屏与主循环共用, 定义在 boot_logo_show 之前) ---- */
+gg_ui_t guider_ui;
+SemaphoreHandle_t lvgl_mutex;   /* weather.c 共享 */
+int g_wall_vis = 0;             /* 图播放: 当前是否只显示壁纸(xcmd 上传完成时置 1) */
+int g_wifi_fw_started = 0;      /* WiFi 固件任务/PM 是否已启动 (只能初始化一次, provision.c 共用) */
+char g_time_str[32] = "Connecting...";
+int  g_wday = -1;               /* 星期 0=周日..6=周六, SNTP 同步后有效 */
 static void wifi_start_parallel(void)
 {
     if (g_cfg.ssid[0] != 0) {
@@ -135,18 +153,63 @@ static void wifi_start_parallel(void)
     }
 }
 
-/* 开机图: 上电后显示开机图 2 秒, 然后一切照旧。
- * 在 lv_init 之前调用(纯 SPI 刷屏, 不依赖 LVGL)。
- * 已上传过开机图(w_bootimg=1)用 media 分区图, 否则默认用出厂内置
- * 安信可 logo(boot_builtin.c) —— 用户无需上位机即可看到启动页。
- * 任何模式都显示(配网模式同样先出开机图 2 秒再进配网页);
- * 正常模式在渲染完成后并行启 STA(见 wifi_start_parallel),
- * 配网模式不启 STA —— AP 由 prov_start 在 logo 之后启动(574 行)。 */
+/* ---- 开机启动屏: 全屏开机图 + 底部 WiFi/NTP 连接状态小字 ----
+ * LVGL 版(需在 lv_init + 显示器注册之后调用): 开机图作为全屏 img 渲染
+ * (直接引用 RGB565 数据, my_flush 负责字节交换), 底部叠加半透明黑条 +
+ * 连接状态小字(与配网页同款 cn18 中文字体, 实时显示 WiFi/NTP 进度)。
+ * 等待联网完成(GOT_IP + NTP 对时)后退出 → main 直接切时钟屏, 首帧即
+ * 真实时间, 不再出现 88:88 占位时钟界面。
+ * 退出条件:
+ *   - 配网/出厂: logo 固定 2 秒后退出(进配网页)
+ *   - 正常模式: NTP 对时成功 → 立即退出(logo 直接跳时间);
+ *     GOT_IP 后 8s 仍未对时 → 兜底退出;conn_timeout_task(45s) 触发
+ *     prov_enter → prov_is_active → 退出(进配网页)
+ * 等待期间最长 45s, 必须喂看门狗。 */
+static const char *boot_st_text(void)
+{
+    if (prov_is_active() || g_cfg.ssid[0] == 0)
+        return "配网模式, 等待设置...";
+    if (!g_got_ip)
+        return g_wifi_fail ? "WiFi 连接失败, 重连中..." : "正在连接 WiFi...";
+    if (!g_ntp_done)
+        return "WiFi 连接成功, 等待 NTP...";
+    return "NTP 检查成功, 即将打开...";
+}
+static void boot_st_update(void)
+{
+    static const char *prev = NULL;
+    const char *s = boot_st_text();
+    if (s != prev) {            /* 常量字符串地址稳定: 仅变化时重绘 */
+        prev = s;
+        lv_label_set_text(g_boot_st, s);
+    }
+}
+static void boot_logo_wait(void)
+{
+    uint32_t t0 = lv_tick_get(), got_ip_t = 0;
+    while (1) {
+        bl_wdt_feed();              /* 等待最长 45s: 期间必须喂看门狗 */
+        xSemaphoreTake(lvgl_mutex, portMAX_DELAY);
+        lv_timer_handler();
+        boot_st_update();
+        xSemaphoreGive(lvgl_mutex);
+        uint32_t t = lv_tick_get();
+        if (prov_is_active()) {                     /* 配网模式: logo 停 2 秒 */
+            if (t - t0 >= 2000) break;
+        } else if (g_cfg.ssid[0] == 0) {            /* 出厂无配置: 2 秒后进配网 */
+            if (t - t0 >= 2000) break;
+        } else {                                    /* 正常模式: 等联网完成 */
+            if (g_ntp_done) break;                  /* 对时完成: logo 直接跳真实时间 */
+            if (!got_ip_t && g_got_ip) got_ip_t = t;
+            if (got_ip_t && t - got_ip_t > 8000) break; /* 已连但 NTP 8s 未对时: 兜底 */
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
 static void boot_logo_show(void)
 {
     const uint8_t *p = NULL;
     uint32_t sz = 0;
-    static uint8_t line[W * 2];
     const char *v = ef_get_env("w_bootimg");
     const char *on = ef_get_env("w_booton");
 
@@ -163,35 +226,61 @@ static void boot_logo_show(void)
         p = boot_builtin;
         sz = BOOT_BUILTIN_BYTES;
     }
+    (void)sz;
 
-    _win(0, 0, W - 1, H - 1);
-    hosal_gpio_output_set(&dc, 1);
-    hosal_gpio_output_set(&cs, 0);
-    /* RGB565 小端 → ST7789 高字节在前: 逐行交换后整行 SPI 发送 */
-    for (uint32_t y = 0; y < H; y++) {
-        for (uint32_t x = 0; x < W; x++) {
-            line[x * 2] = p[1];
-            line[x * 2 + 1] = p[0];
-            p += 2;
-        }
-        SPI_Send_8bits(SPI_ID_0, line, W * 2, SPI_TIMEOUT_ENABLE);
-    }
-    hosal_gpio_output_set(&cs, 1);
-    /* 正常模式: logo 已完整上屏, 再启 STA 并行连接(抢占不影响画面);
-     * 配网模式: 不启 STA, AP 由 prov_start 负责(574 行, 同样在 logo 之后) */
+    memset(&g_boot_img_dsc, 0, sizeof(g_boot_img_dsc));
+    g_boot_img_dsc.header.cf  = LV_IMG_CF_TRUE_COLOR;
+    g_boot_img_dsc.header.w   = W;
+    g_boot_img_dsc.header.h   = H;
+    g_boot_img_dsc.data_size  = W * H * 2;
+    g_boot_img_dsc.data       = p;
+
+    g_boot_scr = lv_obj_create(NULL);
+    lv_obj_set_size(g_boot_scr, W, H);
+    lv_obj_set_style_bg_color(g_boot_scr, lv_color_black(), 0);
+    lv_obj_t *im = lv_img_create(g_boot_scr);
+    lv_img_set_src(im, &g_boot_img_dsc);
+    lv_obj_set_pos(im, 0, 0);
+
+    g_boot_st = lv_label_create(g_boot_scr);
+    lv_obj_align(g_boot_st, LV_ALIGN_BOTTOM_MID, 0, -12);
+    lv_obj_set_style_text_font(g_boot_st, &lv_font_cn18, 0);
+    lv_obj_set_style_text_color(g_boot_st, lv_color_white(), 0);
+    lv_obj_set_style_bg_color(g_boot_st, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(g_boot_st, LV_OPA_60, 0);
+    lv_obj_set_style_pad_all(g_boot_st, 3, 0);
+    lv_label_set_text(g_boot_st, "正在连接 WiFi...");
+
+    lv_scr_load(g_boot_scr);
+    lv_timer_handler();         /* 渲染 logo 首帧: 完整上屏后再启 WiFi, 无 SPI 抢占 */
+
+    /* 正常模式: 启 STA 并行连接(校准/连接与 logo 显示并行);
+     * 配网模式: 不启 STA, AP 由 prov_start 负责(等待循环退出后) */
     if (!prov_is_active())
         wifi_start_parallel();
-    vTaskDelay(pdMS_TO_TICKS(2000));
+
+    boot_logo_wait();           /* 等联网完成/2 秒: 期间底部小字实时显示连接状态 */
+}
+
+/* 时钟 hour/minute 文本同步(仅当真正变化时; SNTP 未同步时 g_time_str 是
+ * "Connecting...", 保持 88:88 占位不覆盖)。时钟首帧渲染前调用一次:
+ * 联网已完成(对时通过)时, logo 直接跳到真实时间, 不闪现 88:88 */
+static void clock_text_sync(void)
+{
+    static char prev_h[3], prev_m[3];
+    if(g_time_str[4]=='-' && !img_wall_anim_busy()){
+        char h[3]={g_time_str[11],g_time_str[12],0};
+        char m[3]={g_time_str[14],g_time_str[15],0};
+        if(strcmp(h,prev_h) || strcmp(m,prev_m)){
+            strcpy(prev_h,h); strcpy(prev_m,m);
+            lv_textarea_set_text(guider_ui.screen.hour,h);
+            lv_textarea_set_text(guider_ui.screen.minute,m);
+        }
+    }
 }
 /* 出厂重置标记 (version.h FW_RESET_MARK): 每次重新编译烧录, 首次开机
  * 自动清空旧设置+媒体分区恢复出厂 (进配网), 之后重刷同版本不再清。 */
 
-gg_ui_t guider_ui;
-SemaphoreHandle_t lvgl_mutex;   /* weather.c 共享 */
-int g_wall_vis = 0;             /* 图播放: 当前是否只显示壁纸(xcmd 上传完成时置 1) */
-int g_wifi_fw_started = 0;      /* WiFi 固件任务/PM 是否已启动 (只能初始化一次, provision.c 共用) */
-char g_time_str[32] = "Connecting...";
-int  g_wday = -1;               /* 星期 0=周日..6=周六, SNTP 同步后有效 */
 
 static void lcd_init(void)
 {
@@ -351,6 +440,7 @@ static void sntp_task(void *pv)
                         d.ntp_hour,d.ntp_minute,d.ntp_second);
                     if (!time_shown) {  /* 时钟正常显示 = 正常使用: 清零计数 */
                         time_shown = 1;
+                        g_ntp_done = 1;     /* 联网完成: boot 屏等待结束, 直接跳时间 */
                         bootcnt_clear();
                         printf("[PROV] count reset (time shown)\r\n");
                     }
@@ -364,7 +454,6 @@ static void sntp_task(void *pv)
 /* ===== WiFi ===== */
 static wifi_conf_t wconf={.country_code="CN"};
 static uint8_t svc_started=0;   /* GOT_IP 服务守卫,防重连后重复建任务 */
-static volatile int g_got_ip=0; /* 上电后是否连上过 WiFi (连接超时判定用) */
 #define CONN_TO_MS (45 * 1000)  /* 上电连接超时: SDK 连接失败后每 ~2s 自动重连(全信道
                                  * 扫描一轮约 3~6s), 45s ≈ 8~10 轮重试, 仍连不上
                                  * (路由器故障/密码被改/信号到不了) → 自动进配网 */
@@ -400,6 +489,7 @@ static void wifi_cb(input_event_t *ev,void *pv){
                 dns_setserver(0, &dns);
             }
             g_got_ip=1;
+            g_wifi_fail=0;      /* 连接成功: 清除失败标志(boot 状态小字) */
             xcmd_send_event("GOT_IP",xcmd_ip_str());
             if(!svc_started){
                 svc_started=1;
@@ -411,6 +501,7 @@ static void wifi_cb(input_event_t *ev,void *pv){
             }
             break;
         case CODE_WIFI_ON_DISCONNECT: {
+            g_wifi_fail = 1;    /* boot 状态小字: "连接失败, 重连中"(GOT_IP 时清除) */
             /* 打印断线原因(便于排查偶发连接失败): 状态码由 SDK 置位,
              * 常见 3=4way 握手超时/密码错, 7=未找到 AP, 10=认证失败 */
             int sc = 0;
@@ -506,13 +597,12 @@ void main(void)
     /* 配置与 lwIP 无条件初始化: 配网模式 AP 也依赖 tcpip(prov_start 直接
      * 启固件任务+AP, 不再走本处)。正常模式的 STA 并行连接由 boot_logo_show
      * 在 logo 渲染完成后启动(见 wifi_start_parallel): 先完整渲染 logo
-     * (纯 SPI, 无抢占), 再启 WiFi —— 开机图的 2 秒与校准/连接并行, 无黑窗 */
+     * (LVGL 首帧, 无 SPI 抢占), 再启 WiFi —— logo 显示与校准/连接并行, 无黑窗 */
     cfg_load(&g_cfg);
     tcpip_init(NULL,NULL);
-    boot_logo_show();   /* 任何模式: logo 渲染 → 停 2 秒 (配网模式也显示开机图;
-                         * 正常模式另在渲染完成后并行启 STA, 见 wifi_start_parallel) */
-    printf("LCD ok, heap=%lu\r\n",(unsigned long)xPortGetFreeHeapSize());
 
+    /* LVGL 提前初始化: boot 启动屏用 LVGL 渲染(开机图 + 底部连接状态小字),
+     * 屏幕背景由各屏自设(boot 屏黑底 / 时钟屏 setup_ui 自带), 不再统一覆盖 */
     lv_init();
     static lv_disp_draw_buf_t dbuf;
     static lv_color_t buf1[W*20];
@@ -521,12 +611,14 @@ void main(void)
     lv_disp_drv_init(&drv);
     drv.hor_res=W;drv.ver_res=H;drv.flush_cb=my_flush;drv.draw_buf=&dbuf;
     lv_disp_drv_register(&drv);
-    lv_obj_set_style_bg_color(lv_scr_act(),lv_color_black(),0);
-    lv_obj_set_style_bg_opa(lv_scr_act(),LV_OPA_COVER,0);
 
     static hosal_timer_dev_t tdev={
         .config={.cb=tick_cb,.period=1000,.reload_mode=TIMER_RELOAD_PERIODIC},.port=0};
     hosal_timer_init(&tdev);hosal_timer_start(&tdev);
+
+    boot_logo_show();   /* 任何模式: logo + WiFi/NTP 状态 → 联网完成或 2 秒后退出
+                         * (正常模式等待对时完成再走, 配网/出厂固定 2 秒) */
+    printf("LCD ok, heap=%lu\r\n",(unsigned long)xPortGetFreeHeapSize());
 
     setup_ui(&guider_ui);
     custom_init(&guider_ui);
@@ -571,6 +663,7 @@ void main(void)
          * (custom/wall_builtin.c, 无需上位机烧图) */
         img_wall_attach(lv_scr_act());
         img_wall_bind();
+        clock_text_sync();          /* 对时已完成: 首帧即真实时间, 不闪现 88:88 */
         lv_timer_handler();         /* 立即渲染时钟首帧: logo 直接切到时钟, 无黑屏窗口 */
     }
 
@@ -607,16 +700,7 @@ void main(void)
 
         /* 更新 hour/minute 两个 textarea(仅当真正变化时;
          * SNTP 未同步时 g_time_str 是 "Connecting...", 保持 88:88 占位不覆盖) */
-        static char prev_h[3], prev_m[3];
-        if(g_time_str[4]=='-' && !img_wall_anim_busy()){
-            char h[3]={g_time_str[11],g_time_str[12],0};
-            char m[3]={g_time_str[14],g_time_str[15],0};
-            if(strcmp(h,prev_h) || strcmp(m,prev_m)){
-                strcpy(prev_h,h); strcpy(prev_m,m);
-                lv_textarea_set_text(guider_ui.screen.hour,h);
-                lv_textarea_set_text(guider_ui.screen.minute,m);
-            }
-        }
+        clock_text_sync();
 
         /* point 冒号闪烁: 0.5s 亮 / 0.5s 灭(亮灭共 1 秒) */
         static int32_t prev_half = -1;
