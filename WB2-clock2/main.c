@@ -169,14 +169,14 @@ static void boot_st_update(void)
     /* 进度条动画: 从 1% 平滑递增到 100%, 速度跟随连接进度 ——
      * 连接 WiFi 中: 慢速爬向 40% (0.3%/20ms ≈ 15%/s);
      * 已连等 NTP: 加速爬向 95% (0.8%/20ms ≈ 40%/s);
-     * NTP 对时完成: 直接满格 100% (随即退出跳时间)。
+     * NTP 对时完成: 快速爬满 100% (2%/20ms), 满格后 boot_logo_wait 才退出跳时间。
      * 联网快 → 早进入加速段 → 总时长短; 联网慢 → 慢速段长。
      * val 用 0.1% 精度避免 20ms 一档的舍入感。 */
     static int val = 10;            /* 1% 起步 */
     if (!g_boot_bar) return;
     int cap = 400, step = 3;
-    if (g_ntp_done) {               /* 对时完成: 满格 */
-        val = 1000;
+    if (g_ntp_done) {               /* 对时完成: 快速爬满(2%/20ms), 满格后再跳 */
+        cap = 1000; step = 40;
     } else if (g_got_ip) {          /* 已连等 NTP: 快速爬向 95% */
         cap = 950; step = 8;
     } else {                        /* 连接中: 慢速爬向 40% */
@@ -193,9 +193,11 @@ static void boot_logo_wait(void)
     uint32_t t0 = lv_tick_get(), got_ip_t = 0;
     while (1) {
         bl_wdt_feed();              /* 等待最长 45s: 期间必须喂看门狗 */
+        int bar_full = 0;
         xSemaphoreTake(lvgl_mutex, portMAX_DELAY);
         lv_timer_handler();
         boot_st_update();
+        if (g_boot_bar && lv_bar_get_value(g_boot_bar) >= 100) bar_full = 1;
         xSemaphoreGive(lvgl_mutex);
         uint32_t t = lv_tick_get();
         if (prov_is_active()) {                     /* 配网模式: logo 停 2 秒 */
@@ -203,7 +205,7 @@ static void boot_logo_wait(void)
         } else if (g_cfg.ssid[0] == 0) {            /* 出厂无配置: 2 秒后进配网 */
             if (t - t0 >= 2000) break;
         } else {                                    /* 正常模式: 等联网完成 */
-            if (g_ntp_done) break;                  /* 对时完成: logo 直接跳真实时间 */
+            if (g_ntp_done && bar_full) break;      /* 对时完成 + 进度条走满: 跳时间 */
             if (!got_ip_t && g_got_ip) got_ip_t = t;
             if (got_ip_t && t - got_ip_t > 8000) break; /* 已连但 NTP 8s 未对时: 兜底 */
         }
