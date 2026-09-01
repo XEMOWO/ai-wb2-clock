@@ -243,7 +243,9 @@ static void boot_logo_show(void)
     lv_obj_set_pos(im, 0, 0);
 
     g_boot_st = lv_label_create(g_boot_scr);
-    lv_obj_align(g_boot_st, LV_ALIGN_BOTTOM_MID, 0, -12);
+    /* 对齐到可视区底部: 面板横用后仅 0~189 行可见(img_upload.h IMG_WALL_H),
+     * LVGL 屏高 220, 底部 30 行物理不可见 —— 偏移 -30 让黑条贴住可视区底边 */
+    lv_obj_align(g_boot_st, LV_ALIGN_BOTTOM_MID, 0, -(H - 190));
     lv_obj_set_style_text_font(g_boot_st, &lv_font_cn18, 0);
     lv_obj_set_style_text_color(g_boot_st, lv_color_white(), 0);
     lv_obj_set_style_bg_color(g_boot_st, lv_color_black(), 0);
