@@ -166,15 +166,27 @@ static void wifi_start_parallel(void)
  * 等待期间最长 45s, 必须喂看门狗。 */
 static void boot_st_update(void)
 {
-    /* 进度条与连接阶段同步: 配网 20% / 连 WiFi 40% / 等 NTP 80% / 完成 100%
-     * (值相同则 lv_bar 不重绘, 无开销) */
-    if (g_boot_bar) {
-        int v = 100;
-        if (prov_is_active() || g_cfg.ssid[0] == 0)      v = 20;
-        else if (!g_got_ip)                              v = 40;
-        else if (!g_ntp_done)                            v = 80;
-        lv_bar_set_value(g_boot_bar, v, LV_ANIM_ON);
+    /* 进度条动画: 从 1% 平滑递增到 100%, 速度跟随连接进度 ——
+     * 连接 WiFi 中: 慢速爬向 40% (0.3%/20ms ≈ 15%/s);
+     * 已连等 NTP: 加速爬向 95% (0.8%/20ms ≈ 40%/s);
+     * NTP 对时完成: 直接满格 100% (随即退出跳时间)。
+     * 联网快 → 早进入加速段 → 总时长短; 联网慢 → 慢速段长。
+     * val 用 0.1% 精度避免 20ms 一档的舍入感。 */
+    static int val = 10;            /* 1% 起步 */
+    if (!g_boot_bar) return;
+    int cap = 400, step = 3;
+    if (g_ntp_done) {               /* 对时完成: 满格 */
+        val = 1000;
+    } else if (g_got_ip) {          /* 已连等 NTP: 快速爬向 95% */
+        cap = 950; step = 8;
+    } else {                        /* 连接中: 慢速爬向 40% */
+        cap = 400; step = 3;
     }
+    if (val < cap) {
+        val += step;
+        if (val > cap) val = cap;
+    }
+    lv_bar_set_value(g_boot_bar, (val + 5) / 10, LV_ANIM_OFF);
 }
 static void boot_logo_wait(void)
 {
@@ -251,7 +263,7 @@ static void boot_logo_show(void)
         lv_obj_set_style_bg_opa(g_boot_bar, LV_OPA_COVER, LV_PART_INDICATOR);
         lv_obj_set_style_radius(g_boot_bar, 4, LV_PART_INDICATOR);
         lv_bar_set_range(g_boot_bar, 0, 100);
-        lv_bar_set_value(g_boot_bar, 40, LV_ANIM_OFF);   /* 初始: 连接中 */
+        lv_bar_set_value(g_boot_bar, 1, LV_ANIM_OFF);   /* 初始 1%, 循环内递增 */
     }
 
     lv_scr_load(g_boot_scr);
