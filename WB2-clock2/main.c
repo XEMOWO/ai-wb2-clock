@@ -17,6 +17,8 @@
 #include <aos/yloop.h>
 #include <aos/kernel.h>
 #include <lwip/tcpip.h>
+#include <lwip/dns.h>
+#include <lwip/ip4_addr.h>
 #include <wifi_mgmr_ext.h>
 #include <hal_wifi.h>
 #include <sntp.h>
@@ -115,10 +117,31 @@ static void my_flush(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *colo
 }
 static void tick_cb(void *arg){ lv_tick_inc(1); }
 
+/* ---- WiFi 并行启动(开机图期间) ----
+ * 必须在 boot_logo_show 的 SPI 刷屏完成后才调用: hal_wifi_start_firmware_task
+ * 的射频校准是高优先级长任务, 若在刷屏前启动会抢占 SPI, 导致 logo
+ * 只渲染一半就黑屏("logo 闪一下")。渲染完成后再启, logo 完整上屏 2 秒,
+ * 校准/连接全部在 2 秒内并行完成。
+ * 注意: cfg_load + tcpip_init 由 main() 无条件完成(配网模式 AP 也依赖
+ * lwIP), 本函数只负责正常模式下的 STA 连接任务。 */
+static void wifi_entry(void *pv);
+static void conn_timeout_task(void *arg);
+static void wifi_start_parallel(void)
+{
+    if (g_cfg.ssid[0] != 0) {
+        xTaskCreate(wifi_entry,"wifi",1024*3,NULL,15,NULL);
+        prov_keepalive_start();
+        xTaskCreate(conn_timeout_task, "conn_to", 1024 * 2, NULL, 5, NULL);
+    }
+}
+
 /* 开机图: 上电后显示开机图 2 秒, 然后一切照旧。
  * 在 lv_init 之前调用(纯 SPI 刷屏, 不依赖 LVGL)。
  * 已上传过开机图(w_bootimg=1)用 media 分区图, 否则默认用出厂内置
- * 安信可 logo(boot_builtin.c) —— 用户无需上位机即可看到启动页 */
+ * 安信可 logo(boot_builtin.c) —— 用户无需上位机即可看到启动页。
+ * 任何模式都显示(配网模式同样先出开机图 2 秒再进配网页);
+ * 正常模式在渲染完成后并行启 STA(见 wifi_start_parallel),
+ * 配网模式不启 STA —— AP 由 prov_start 在 logo 之后启动(574 行)。 */
 static void boot_logo_show(void)
 {
     const uint8_t *p = NULL;
@@ -127,7 +150,11 @@ static void boot_logo_show(void)
     const char *v = ef_get_env("w_bootimg");
     const char *on = ef_get_env("w_booton");
 
-    if (on != NULL && on[0] == '0') return;      /* 开关关闭 */
+    if (on != NULL && on[0] == '0') {   /* 开关关闭: 不显示 logo, 但正常模式 WiFi 照常并行 */
+        if (!prov_is_active())
+            wifi_start_parallel();
+        return;
+    }
     if (v != NULL && v[0] == '1' &&
         img_boot_get((const void **)&p, &sz) == 0 && p && sz >= IMG_BOOT_BYTES) {
         /* 已上传开机图: media 分区 XIP */
@@ -150,6 +177,10 @@ static void boot_logo_show(void)
         SPI_Send_8bits(SPI_ID_0, line, W * 2, SPI_TIMEOUT_ENABLE);
     }
     hosal_gpio_output_set(&cs, 1);
+    /* 正常模式: logo 已完整上屏, 再启 STA 并行连接(抢占不影响画面);
+     * 配网模式: 不启 STA, AP 由 prov_start 负责(574 行, 同样在 logo 之后) */
+    if (!prov_is_active())
+        wifi_start_parallel();
     vTaskDelay(pdMS_TO_TICKS(2000));
 }
 /* 出厂重置标记 (version.h FW_RESET_MARK): 每次重新编译烧录, 首次开机
@@ -207,6 +238,8 @@ static void factory_reset_if_new(void)
         "w_wall","w_wmode","w_wsec","w_wclk","w_wanim",
         "w_bgc1","w_bgc2","w_bgdir",
         "w_bootimg","w_booton",
+        "w_plast",   /* 配网保持标志: 出厂重置必须退出配网模式, 否则每次
+                      * 开机直接 resume 配网, 永远看不到开机图 */
         /* 注: 开机计数不在清除列表 —— 计数存 media 扇区, 由下方整区
          * 擦除连带清除, 但会先读回再恢复, 出厂重置不打断连按计数 */
     };
@@ -220,7 +253,11 @@ static void factory_reset_if_new(void)
         bl_mtd_erase(h, 0, 0x47000);        /* media 分区整区 290KB */
         bl_mtd_close(h);
     }
-    if (boot_cnt > 0) bootcnt_restore((uint32_t)boot_cnt);  /* 恢复计数 */
+    /* 未达配网阈值(<5)的计数恢复, 不打断连按复位进配网的测试方式;
+     * 已 >=5 的计数是崩溃/反复重启累积的残留(触发配网的使命早已完成,
+     * 本应被消费), 恢复它只会让出厂重置后仍被强制进配网 —— 直接清零 */
+    if (boot_cnt > 0 && boot_cnt < PROV_NEED_COUNT)
+        bootcnt_restore((uint32_t)boot_cnt);
     printf("[CFG] factory reset done (fw=%s)\r\n", FW_RESET_MARK);
 }
 
@@ -240,7 +277,10 @@ static void factory_reset_if_new(void)
 static void sntp_start(void *arg)
 {
     sntp_setoperatingmode(SNTP_OPMODE_POLL);
-    sntp_setservername(0, "ntp.aliyun.com");
+    /* 0: 阿里云NTP直连IP, lwIP dns_gethostbyname 对点分IP直接返回, 免DNS查询 */
+    sntp_setservername(0, "203.107.6.88");
+    /* 1: 域名兜底, IP 变更或 0 号超时时自动切换 (SNTP_MAX_SERVERS=2) */
+    sntp_setservername(1, "ntp.aliyun.com");
     sntp_init();
 }
 
@@ -252,7 +292,7 @@ static void sntp_task(void *pv)
 {
     static int time_shown = 0;      /* 首次显示时间 → 清零开机计数 */
     tcpip_callback(sntp_start, NULL);
-    vTaskDelay(pdMS_TO_TICKS(3000));
+    vTaskDelay(pdMS_TO_TICKS(500));     /* SNTP_STARTUP_DELAY=0 已去掉随机延时, 500ms 足够发首包 */
     while(1){
         uint64_t now_ms = 0;
         /* 用 SDK 系统毫秒时间 (sntp 同步时由 sntp_process 写入精确服务器时间,
@@ -352,6 +392,13 @@ static void wifi_cb(input_event_t *ev,void *pv){
             wifi_connect(g_cfg.ssid,g_cfg.pwd); break;
         case CODE_WIFI_ON_GOT_IP:
             printf("[WiFi] GOT IP\r\n");
+            /* DHCP 已用路由器 DNS 填了 0/1 号位, 在此把阿里公共DNS 设到 0 号位
+             * (1 号位保留路由器 DNS 兜底), 加速天气等域名的解析 */
+            {
+                ip4_addr_t dns;
+                IP4_ADDR(&dns, 223, 5, 5, 5);
+                dns_setserver(0, &dns);
+            }
             g_got_ip=1;
             xcmd_send_event("GOT_IP",xcmd_ip_str());
             if(!svc_started){
@@ -456,7 +503,14 @@ void main(void)
     bl_wdt_init(30000);     /* 硬件看门狗 30s: 死机自动复位(主循环喂狗) */
 
     lcd_init();
-    boot_logo_show();       /* 有开机图: 上电显示 2 秒, 然后正常初始化 */
+    /* 配置与 lwIP 无条件初始化: 配网模式 AP 也依赖 tcpip(prov_start 直接
+     * 启固件任务+AP, 不再走本处)。正常模式的 STA 并行连接由 boot_logo_show
+     * 在 logo 渲染完成后启动(见 wifi_start_parallel): 先完整渲染 logo
+     * (纯 SPI, 无抢占), 再启 WiFi —— 开机图的 2 秒与校准/连接并行, 无黑窗 */
+    cfg_load(&g_cfg);
+    tcpip_init(NULL,NULL);
+    boot_logo_show();   /* 任何模式: logo 渲染 → 停 2 秒 (配网模式也显示开机图;
+                         * 正常模式另在渲染完成后并行启 STA, 见 wifi_start_parallel) */
     printf("LCD ok, heap=%lu\r\n",(unsigned long)xPortGetFreeHeapSize());
 
     lv_init();
@@ -490,43 +544,40 @@ void main(void)
         lv_obj_set_style_opa(clock_tas[i], LV_OPA_TRANSP, LV_PART_CURSOR | LV_STATE_DEFAULT);
     }
 
+    /* 首帧渲染移到下方分支之后: 配网路径直接渲染配网页(跳过时钟界面
+     * 黑屏帧, logo 2 秒后直接进配网页), 正常路径渲染时钟首帧
+     * (WiFi 已在 logo 2 秒内并行连接, 若 SNTP 已对时, 首帧就是真实时间) */
     printf("UI ok, heap=%lu\r\n",(unsigned long)xPortGetFreeHeapSize());
     printf("[MEM] Flash: ~791KB used / 2MB | RAM free heap: %lu B\r\n",
            (unsigned long)xPortGetFreeHeapSize());
 
-    /* 串口命令协议 + flash 配置(此前 lcd_init 的延时已让 yloop 完成 vfs/easyflash 初始化) */
-    cfg_load(&g_cfg);
+    /* 串口命令协议(flash 配置已在上方 lcd_init 后读取;
+     * 此前 lcd_init 的延时已让 yloop 完成 vfs/easyflash 初始化) */
     /* 时钟屏背景: 新 UI 设计自带黑底(gg_screen.c), 开机不再用渐变覆盖;
      * #XBG 串口命令仍可运行时修改(bg_apply 由 xcmd.c 调用) */
     xcmd_init();
 
     if (prov_is_active()) {
         prov_ui_init();             /* 配网模式: 切到配网界面 (必须在 prov_boot_check 之后) */
+        lv_timer_handler();         /* 立即渲染配网页: logo 后直接进配网, 无黑屏帧 */
     } else if (g_cfg.ssid[0] == 0) {
-        /* 出厂无 WiFi 配置: 不建壁纸层, 稍后由 prov_enter 直接进配网 */
+        /* 出厂无 WiFi 配置: 不建壁纸层, 直接进配网(不等 20 秒);
+         * 需在 lv_init/UI 之后(prov_ui_init 用 LVGL) */
+        prov_enter();
+        lv_timer_handler();         /* 立即渲染配网页: logo 2 秒后直进配网, 跳过时钟界面黑屏帧 */
     } else {
         /* 壁纸层(全屏最底层): 开机默认显示时钟, 壁纸由图播放轮播(#XWALL 开启)切换;
          * 总是绑定图源: 已上传过图用 media 分区 XIP 图, 否则用出厂内置壁纸
          * (custom/wall_builtin.c, 无需上位机烧图) */
         img_wall_attach(lv_scr_act());
         img_wall_bind();
+        lv_timer_handler();         /* 立即渲染时钟首帧: logo 直接切到时钟, 无黑屏窗口 */
     }
 
-
-    /* WiFi + SNTP + Weather (配网模式走 prov_start 替代 wifi_entry) */
-    tcpip_init(NULL,NULL);
+    /* 配网模式的网络服务(正常模式的 wifi_entry 已在上方 lcd_init 后提前启动,
+     * 与开机图并行连接; 配网模式走 prov_start: AP + captive portal) */
     if (prov_is_active())
         xTaskCreate(prov_start,"prov",1024*4,NULL,15,NULL);
-    else if (g_cfg.ssid[0] == 0)
-        prov_enter();               /* 出厂无 WiFi 配置: 直接进配网(不等 20 秒) */
-    else {
-        /* 已配置设备: 上电 20s 内连不上 WiFi → 自动进配网(路由器故障/密码
-         * 被改/信号到不了时直接重配); 连上之后运行中断网只走离线时钟
-         * (有漂移校准)不进配网; 5×EN 仍可随时强制重配 */
-        xTaskCreate(wifi_entry,"wifi",1024*3,NULL,15,NULL);
-        prov_keepalive_start();     /* 稳定运行 3 分钟后清零开机计数(无网兜底) */
-        xTaskCreate(conn_timeout_task, "conn_to", 1024 * 2, NULL, 5, NULL);
-    }
 
     uint32_t lt=0,fc=0;
     uint32_t wall_lt=0;

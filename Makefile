@@ -39,6 +39,15 @@ INCLUDE_COMPONENTS += $(PROJECT_NAME)
 EXTRA_CFLAGS += -D MBEDTLS_USER_CONFIG_FILE=\"mbedtls_user_config.h\"
 # NTP 重同步周期: 默认 1 小时 → 60 秒(离线走时校准需要较密的对时点)
 EXTRA_CFLAGS += -D SNTP_UPDATE_DELAY=60000
+# lwIP SNTP 加速(lwip/apps/sntp_opts.h 均为 #if !defined 保护, 可 -D 覆盖):
+#   SNTP_STARTUP_DELAY=0   去掉 sntp_init 后随机 0~5s 首包延时(SNTP_STARTUP_DELAY_FUNC)
+#   SNTP_RECV_TIMEOUT=3000 UDP 首包丢失时 15s 才重发 -> 3s 快速重发
+#   SNTP_RETRY_TIMEOUT=3000 同上, 重试指数退避起点
+#   SNTP_MAX_SERVERS=2    默认只有 1 个槽位, 开 2 个做 IP/域名双兜底
+EXTRA_CFLAGS += -D SNTP_STARTUP_DELAY=0
+EXTRA_CFLAGS += -D SNTP_RECV_TIMEOUT=3000
+EXTRA_CFLAGS += -D SNTP_RETRY_TIMEOUT=3000
+EXTRA_CFLAGS += -D SNTP_MAX_SERVERS=2
 # 上电不打印 SDK 启动信息: blog INFO + bfl_main puts + boot2 分区表 + easyflash INFO。
 # 有用的信息(版本/boot 计数等)已挪进 main.c 的 boot_banner_show()。
 EXTRA_CFLAGS += -D SYS_BOOT_LOG_DISABLE

@@ -48,7 +48,7 @@
 extern lv_font_t lv_font_montserrat_36;   /* custom/ 提供的 36px 字体 (AP 名) */
 
 /* ============ 复位计数 (bootcnt 纯 flash 扇区, bfl_main 极早期) ============ */
-#define PROV_NEED_COUNT     5      /* 累计开机次数 */
+/* PROV_NEED_COUNT 已移至 provision.h (main.c 出厂重置共用) */
 #define PROV_KEEPALIVE_MS   (3 * 60 * 1000)   /* 正常稳定运行 3 分钟 → 清零计数 */
 
 #define K_PLAST  "w_plast"   /* 配网保持标志 0/1 */

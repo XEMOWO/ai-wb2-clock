@@ -13,6 +13,8 @@
 
 #include "version.h"   /* 产品名/版本号 (配网页 v{{VER}} 自带 v 前缀) */
 
+#define PROV_NEED_COUNT 5   /* 累计开机次数阈值: >=5 → 进入配网模式 (main.c 出厂重置也用) */
+
 int prov_boot_check(void);      /* main 上电第一时间调用: 计数/保持判断, 返回 1=配网模式 */
 int prov_is_active(void);       /* 当前是否配网模式 */
 void prov_keepalive_start(void);/* 正常模式: 稳定运行 3 分钟后清零开机计数 */
