@@ -166,21 +166,25 @@ static void wifi_start_parallel(void)
  * 等待期间最长 45s, 必须喂看门狗。 */
 static void boot_st_update(void)
 {
-    /* 进度条动画: 从 1% 平滑递增到 100%, 速度跟随连接进度 ——
-     * 连接 WiFi 中: 慢速爬向 40% (0.3%/20ms ≈ 15%/s);
-     * 已连等 NTP: 加速爬向 95% (0.8%/20ms ≈ 40%/s);
-     * NTP 对时完成: 快速爬满 100% (2%/20ms), 满格后 boot_logo_wait 才退出跳时间。
-     * 联网快 → 早进入加速段 → 总时长短; 联网慢 → 慢速段长。
+    /* 进度条动画: 从 1% 平滑递增到 100%, 前段快、末段慢 ——
+     * 连接 WiFi 中: 中速爬向 60% (0.4%/20ms ≈ 20%/s);
+     * 已连等 NTP: 快速爬向 92% (1.2%/20ms ≈ 60%/s);
+     * NTP 对时完成: 快补到 92%, 最后 92→100 慢速磨满 (0.2%/20ms ≈ 10%/s),
+     * 满格后 boot_logo_wait 才退出跳时间。
      * val 用 0.1% 精度避免 20ms 一档的舍入感。 */
     static int val = 10;            /* 1% 起步 */
     if (!g_boot_bar) return;
-    int cap = 400, step = 3;
-    if (g_ntp_done) {               /* 对时完成: 快速爬满(2%/20ms), 满格后再跳 */
-        cap = 1000; step = 40;
-    } else if (g_got_ip) {          /* 已连等 NTP: 快速爬向 95% */
-        cap = 950; step = 8;
-    } else {                        /* 连接中: 慢速爬向 40% */
-        cap = 400; step = 3;
+    int cap, step;
+    if (g_ntp_done) {
+        /* 对时完成: 快补到 92%, 最后一小段 (92→100) 慢速磨满 (满格后退出) */
+        if (val < 920) { cap = 920; step = 40; }
+        else           { cap = 1000; step = 2; }
+    } else if (g_got_ip) {
+        /* 已连等 NTP: 快速爬向 92% */
+        cap = 920; step = 12;
+    } else {
+        /* 连接中: 中速爬向 60% (前段快) */
+        cap = 600; step = 4;
     }
     if (val < cap) {
         val += step;
