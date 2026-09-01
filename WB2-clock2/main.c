@@ -234,11 +234,12 @@ static void boot_logo_show(void)
     lv_img_set_src(im, &g_boot_img_dsc);
     lv_obj_set_pos(im, 0, 0);
 
-    /* 连接进度条(无文字): 仅正常联网模式显示 —— 配网/出厂模式的 logo
-     * 保持干净(纯 logo 2 秒); 位置原状态小字处 (16,150), 高 10, 可视区
-     * 0~189 内; 轨道深色底 + 指示器填充时钟蓝 0x2196f3(主界面时钟同色) */
+    /* 连接进度条(无文字): 仅正常联网模式显示 —— 配网模式(5 次 EN)和
+     * 出厂无配置(烧录后首次开机, 2 秒后进配网页)的 logo 都保持干净
+     * (纯 logo); 位置原状态小字处 (16,150), 高 10, 可视区 0~189 内;
+     * 轨道深色底 + 指示器填充时钟蓝 0x2196f3(主界面时钟同色) */
     g_boot_bar = NULL;
-    if (!prov_is_active()) {
+    if (!prov_is_active() && g_cfg.ssid[0] != 0) {
         g_boot_bar = lv_bar_create(g_boot_scr);
         lv_obj_set_size(g_boot_bar, 288, 10);
         lv_obj_set_pos(g_boot_bar, 16, 150);
