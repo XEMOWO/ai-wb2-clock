@@ -132,9 +132,7 @@ int  g_ntp_done = 0;            /* NTP 首次对时完成: boot 屏等待联网�
 static int g_wifi_fail = 0;     /* 收到过 WiFi 断开事件(底部状态小字显示"连接失败") */
 static volatile int g_got_ip=0; /* 上电后是否连上过 WiFi (连接超时判定用) */
 
-extern const lv_font_t lv_font_cn18;    /* 18px 中文字库 (boot 状态小字, 配网页同款) */
-static lv_obj_t *g_boot_scr;            /* 开机启动屏(logo + 底部状态小字) */
-static lv_obj_t *g_boot_st;
+static lv_obj_t *g_boot_scr;            /* 开机启动屏(logo + 连接进度条) */
 static lv_obj_t *g_boot_bar;            /* 连接进度条(时钟蓝 0x2196f3 填充) */
 static lv_img_dsc_t g_boot_img_dsc;
 
@@ -154,10 +152,10 @@ static void wifi_start_parallel(void)
     }
 }
 
-/* ---- 开机启动屏: 全屏开机图 + 底部 WiFi/NTP 连接状态小字 ----
+/* ---- 开机启动屏: 全屏开机图 + 连接进度条 ----
  * LVGL 版(需在 lv_init + 显示器注册之后调用): 开机图作为全屏 img 渲染
- * (直接引用 RGB565 数据, my_flush 负责字节交换), 底部叠加半透明黑条 +
- * 连接状态小字(与配网页同款 cn18 中文字体, 实时显示 WiFi/NTP 进度)。
+ * (直接引用 RGB565 数据, my_flush 负责字节交换), 中部一条蓝色进度条
+ * (时钟蓝 0x2196f3) 实时反映 WiFi/NTP 连接阶段, 无文字。
  * 等待联网完成(GOT_IP + NTP 对时)后退出 → main 直接切时钟屏, 首帧即
  * 真实时间, 不再出现 88:88 占位时钟界面。
  * 退出条件:
@@ -166,24 +164,8 @@ static void wifi_start_parallel(void)
  *     GOT_IP 后 8s 仍未对时 → 兜底退出;conn_timeout_task(45s) 触发
  *     prov_enter → prov_is_active → 退出(进配网页)
  * 等待期间最长 45s, 必须喂看门狗。 */
-static const char *boot_st_text(void)
-{
-    if (prov_is_active() || g_cfg.ssid[0] == 0)
-        return "配网模式, 等待设置...";
-    if (!g_got_ip)
-        return g_wifi_fail ? "WiFi 连接失败, 重连中..." : "正在连接 WiFi...";
-    if (!g_ntp_done)
-        return "WiFi 连接成功, 等待 NTP...";
-    return "NTP 检查成功, 即将打开...";
-}
 static void boot_st_update(void)
 {
-    static const char *prev = NULL;
-    const char *s = boot_st_text();
-    if (s != prev) {            /* 常量字符串地址稳定: 仅变化时重绘 */
-        prev = s;
-        lv_label_set_text(g_boot_st, s);
-    }
     /* 进度条与连接阶段同步: 配网 20% / 连 WiFi 40% / 等 NTP 80% / 完成 100%
      * (值相同则 lv_bar 不重绘, 无开销) */
     if (g_boot_bar) {
@@ -252,21 +234,11 @@ static void boot_logo_show(void)
     lv_img_set_src(im, &g_boot_img_dsc);
     lv_obj_set_pos(im, 0, 0);
 
-    g_boot_st = lv_label_create(g_boot_scr);
-    /* 与配网页状态小字一致(provision.c p_state_lbl): 18px 中文字库、
-     * 灰色 0x9AA0B4、左上 (16,150) —— 该位置在可视区内(可见 0~189 行) */
-    lv_obj_set_style_text_font(g_boot_st, &lv_font_cn18, 0);
-    lv_obj_set_style_text_color(g_boot_st, lv_color_hex(0x9AA0B4), 0);
-    lv_label_set_long_mode(g_boot_st, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(g_boot_st, 288);
-    lv_label_set_text(g_boot_st, "正在连接 WiFi...");
-    lv_obj_align(g_boot_st, LV_ALIGN_TOP_LEFT, 16, 150);
-
-    /* 连接进度条: 状态小字下方 (16,176), 高 8, 可视区 0~189 内;
+    /* 连接进度条(无文字): 原状态小字位置 (16,150), 高 10, 可视区 0~189 内;
      * 轨道深色底 + 指示器填充时钟蓝 0x2196f3(主界面时钟同色) */
     g_boot_bar = lv_bar_create(g_boot_scr);
-    lv_obj_set_size(g_boot_bar, 288, 8);
-    lv_obj_set_pos(g_boot_bar, 16, 176);
+    lv_obj_set_size(g_boot_bar, 288, 10);
+    lv_obj_set_pos(g_boot_bar, 16, 150);
     lv_obj_set_style_bg_color(g_boot_bar, lv_color_hex(0x1E2338), 0);
     lv_obj_set_style_bg_opa(g_boot_bar, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(g_boot_bar, 0, 0);
