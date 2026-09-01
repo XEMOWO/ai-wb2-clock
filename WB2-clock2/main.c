@@ -259,20 +259,20 @@ static void boot_logo_show(void)
 
     /* 连接进度条(无文字): 仅正常联网模式显示 —— 配网模式(5 次 EN)和
      * 出厂无配置(烧录后首次开机, 2 秒后进配网页)的 logo 都保持干净
-     * (纯 logo); 位置原状态小字处 (16,150), 高 6 细条, 可视区 0~189 内;
+     * (纯 logo); 位置原状态小字处 (16,150), 高 4 细条, 可视区 0~189 内;
      * 轨道深色底 + 指示器填充时钟蓝 0x2196f3(主界面时钟同色) */
     g_boot_bar = NULL;
     if (!prov_is_active() && g_cfg.ssid[0] != 0) {
         g_boot_bar = lv_bar_create(g_boot_scr);
-        lv_obj_set_size(g_boot_bar, 288, 6);
+        lv_obj_set_size(g_boot_bar, 288, 4);
         lv_obj_set_pos(g_boot_bar, 16, 150);
         lv_obj_set_style_bg_color(g_boot_bar, lv_color_hex(0x1E2338), 0);
         lv_obj_set_style_bg_opa(g_boot_bar, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(g_boot_bar, 0, 0);
-        lv_obj_set_style_radius(g_boot_bar, 3, 0);
+        lv_obj_set_style_radius(g_boot_bar, 2, 0);
         lv_obj_set_style_bg_color(g_boot_bar, lv_color_hex(0x2196f3), LV_PART_INDICATOR);
         lv_obj_set_style_bg_opa(g_boot_bar, LV_OPA_COVER, LV_PART_INDICATOR);
-        lv_obj_set_style_radius(g_boot_bar, 3, LV_PART_INDICATOR);
+        lv_obj_set_style_radius(g_boot_bar, 2, LV_PART_INDICATOR);
         lv_bar_set_range(g_boot_bar, 0, 100);
         lv_bar_set_value(g_boot_bar, 1, LV_ANIM_OFF);   /* 初始 1%, 循环内递增 */
     }
