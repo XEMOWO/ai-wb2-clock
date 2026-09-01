@@ -188,6 +188,9 @@ static volatile int s_connecting = 0;   /* 已收到配置, STA 连接中 */
 static volatile int s_conn_fail = 0;    /* STA 连接失败 (手机端 /getStatus 轮询用) */
 static volatile int s_retry_left = 0;   /* STA 连接失败剩余自动重试次数 (saveInfo 时重置) */
 static volatile int s_http_started = 0;
+static int s_ap_chan = 6;               /* AP 当前信道 (prov_ap_start 初始 ch6) */
+static int s_try_chan = 0;              /* 目标路由器信道: handle_save 扫到后记录,
+                                         * 重试任务定向连接用 (0=未知, 全信道扫描) */
 
 /* STA 连接偶发失败(4way 握手超时/扫描丢 AP)重连即愈; 但 SDK 自动重连在
  * 单射频 AP+STA 共存的配网模式下会风暴式耗尽描述符, 必须关闭, 由应用层
@@ -201,9 +204,9 @@ static void prov_retry_task(void *arg)
     vTaskDelay(pdMS_TO_TICKS(PROV_RETRY_DLY));
     /* 延迟窗口内可能已 GOT_IP 或用户重新提交: 状态不符则放弃重试 */
     if (g_prov_active && s_connecting && !s_configured && !s_conn_fail) {
-        printf("[PROV] STA retry connect (%d left)\r\n", s_retry_left);
+        printf("[PROV] STA retry connect (%d left, chan %d)\r\n", s_retry_left, s_try_chan);
         wifi_interface_t iface = wifi_mgmr_sta_enable();
-        wifi_mgmr_sta_connect(iface, g_cfg.ssid, g_cfg.pwd, NULL, NULL, 0, 0);
+        wifi_mgmr_sta_connect(iface, g_cfg.ssid, g_cfg.pwd, NULL, NULL, 0, s_try_chan);
     }
     vTaskDelete(NULL);
 }
@@ -216,6 +219,7 @@ static void prov_ap_start(void)
     s_ap_if = wifi_mgmr_ap_enable();
     wifi_mgmr_conf_max_sta(4);
     wifi_mgmr_ap_start(s_ap_if, s_ap_ssid, 0, NULL, 6);   /* 开放网络, 无需密码 */
+    s_ap_chan = 6;      /* 记录 AP 当前信道 (切换逻辑判断用) */
 
     /* 静态 IP + 系统 DHCP 服务 (lwip_dhcpd) */
     ap_netif = netif_find("ap1");
@@ -293,14 +297,15 @@ static void prov_wifi_cb(input_event_t *ev, void *pv)
                                                   * 描述符耗尽 (No enough DESC), AP 数据
                                                   * 通路被堵死, 手机轮询不到失败状态 */
             printf("[PROV] STA connect failed (code %d)\r\n", sc);
-            /* 密码错误不重试, 立即反馈失败 (重试也没用, 白等 12s):
+            /* 只有密码错才不重试, 立即反馈失败 (重试也没用, 白等 12s):
              *   sc 8 = WLAN_FW_4WAY_HANDSHAKE_ERROR_PSK_TIMEOUT_FAILURE
              *          (SDK 状态码串: "Passwd error, 4-way handshake timeout")
-             *   sc 6 = WLAN_FW_DEAUTH_BY_AP_WHEN_NOT_CONNECTION
-             *          (路由器在握手阶段踢掉 STA, 即 802.11 reason 15)
-             * 其余状态码视为偶发失败(路由器不在线/扫描丢 AP/握手被干扰),
+             *   sc 6 = WLAN_FW_DEAUTH_BY_AP_WHEN_NOT_CONNECTION 是偶发:
+             *          单射频 AP+STA 异信道瞬间 (AP 刚切完/手机跟随间隙) 路由器
+             *          会在 DHCP 阶段踢 STA, 重试即愈 —— 不能判密码错
+             * 其余状态码也视为偶发失败(路由器不在线/扫描丢 AP/握手被干扰),
              * 自动重试有限次 */
-            if (sc == 8 || sc == 6) {
+            if (sc == 8) {
                 s_connecting = 0;
                 s_conn_fail = 1;            /* 手机端 /getStatus 轮询 → fail */
                 prov_ui_status("连接失败, 请检查密码", C_ERR);
@@ -501,7 +506,7 @@ static const char PROV_HTML[] =
     "l>\n<div class=\"row\"><input id=\"ssid\" placeholder=\"输入或选择WiFi名\" autocomplete=\"off\""
     ">\n<button onclick=\"toggleList()\">&#9660;</button>\n<button onclick=\"scan()\">扫描</b"
     "utton></div>\n<div id=\"wlist\"></div>\n<label>密码</label>\n<div class=\"row\"><input id=\"pwd\" type=\"password"
-    "\" placeholder=\"路由器密码\"><button onclick=\"togglePwd()\">&#128065;</button></div>\n<!-- 城市选择已注释(出厂不带天气功能): <label>城市 (用于天气)</label>\n<div class=\"row\"><input id=\"city"
+    "\" placeholder=\"路由器密码\"><button type=\"button\" onclick=\"togglePwd()\">&#128065;</button></div>\n<!-- 城市选择已注释(出厂不带天气功能): <label>城市 (用于天气)</label>\n<div class=\"row\"><input id=\"city"
     "\" placeholder=\"输入或选择城市\" autocomplete=\"off\" oninput=\"cityFilter()\">\n<button oncli"
     "ck=\"toggleCity()\">&#9660;</button></div>\n<div id=\"clist\"></div> -->\n<button id=\"btnSave\" onclick="
     "\"save()\">连接</button>\n<div id=\"msg\"></div><script>\nvar CITIES=[\"石家庄\", \"唐山\", \"秦皇岛\""
@@ -581,7 +586,7 @@ static const char PROV_HTML[] =
     "}else if(fails>=10){\ndocument.getElementById('msg').textContent='设备重启中, 请稍候...'\n"
     "}else{\ndocument.getElementById('msg').textContent='正在连接 WiFi...'\n}\nif(myGen==pGen)setTimeout(poll,1000)\n"
     "})\n})()\n}"
-    "function togglePwd(){var p=document.getElementById('pwd');p.type=p.type==='password'?'text':'password'}\nwindow.onload=function(){};\n</script>\n<div style=\"text-align:center;color:#5a5a7a;font-size:11px;margin-top:16px\">xemowo &middot; v{{VER}} &middot; {{MAC}}</div>\n</body></html>";
+    "function togglePwd(){var p=document.getElementById('pwd');p.blur();p.type=p.type==='password'?'text':'password';setTimeout(function(){p.blur()},100)}\nwindow.onload=function(){};\n</script>\n<div style=\"text-align:center;color:#5a5a7a;font-size:11px;margin-top:16px\">xemowo &middot; v{{VER}} &middot; {{MAC}}</div>\n</body></html>";
 
 #define REQ_BUF_SZ 4096
 
@@ -903,19 +908,28 @@ static void handle_save(struct netconn *conn, const char *body)
         {
             int tch = prov_scan_match_channel(g_cfg.ssid);
             if (tch >= 1 && tch <= 13) {
-                if (tch != 6) {     /* AP 默认 ch6 (prov_ap_start) */
+                s_try_chan = tch;   /* 记录目标信道: 重试任务也定向连接 */
+                if (tch != s_ap_chan) {
                     wifi_mgmr_ap_chan_switch(&s_ap_if, tch, 0);
-                    vTaskDelay(pdMS_TO_TICKS(150));  /* 等 mgmr 完成切换再启 STA */
+                    /* 切换是异步事件 (mgmr 事件队列) + 固件发 CSA beacon 后
+                     * 才真正换信道, 手机跟随也要时间: 等 1s 再启 STA。
+                     * 若等不够, STA 已在新信道而 AP 还在旧信道 → 单射频冲突
+                     * → 路由器在 DHCP 阶段踢 STA (sc=6) */
+                    vTaskDelay(pdMS_TO_TICKS(1000));
+                    s_ap_chan = tch;
                     printf("[PROV] AP chan -> %d (match %s)\r\n", tch, g_cfg.ssid);
                 } else {
-                    printf("[PROV] target on ch6, AP already there\r\n");
+                    printf("[PROV] target on ch%d, AP already there\r\n", tch);
                 }
             } else {
-                printf("[PROV] target ch unknown, keep AP ch6\r\n");
+                s_try_chan = 0;     /* 信道未知: 保持 AP 现状, STA 全信道扫描 */
+                printf("[PROV] target ch unknown, keep AP ch%d\r\n", s_ap_chan);
             }
         }
         wifi_interface_t iface = wifi_mgmr_sta_enable();
-        wifi_mgmr_sta_connect(iface, g_cfg.ssid, g_cfg.pwd, NULL, NULL, 0, 0);
+        /* chan_id = s_try_chan: 已知信道定向连接, 免全信道扫描 (~4s, 期间射频
+         * 逐信道跳频会打断 AP 数据通路, 且拉长 AP/STA 异信道冲突窗口) */
+        wifi_mgmr_sta_connect(iface, g_cfg.ssid, g_cfg.pwd, NULL, NULL, 0, s_try_chan);
     } else {
         snprintf(resp, sizeof(resp), "{\"status\":\"err\",\"error\":\"flash save failed\"}");
         prov_ui_status("配网失败, 请重连", C_ERR);
