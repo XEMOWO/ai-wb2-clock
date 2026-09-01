@@ -234,20 +234,24 @@ static void boot_logo_show(void)
     lv_img_set_src(im, &g_boot_img_dsc);
     lv_obj_set_pos(im, 0, 0);
 
-    /* 连接进度条(无文字): 原状态小字位置 (16,150), 高 10, 可视区 0~189 内;
-     * 轨道深色底 + 指示器填充时钟蓝 0x2196f3(主界面时钟同色) */
-    g_boot_bar = lv_bar_create(g_boot_scr);
-    lv_obj_set_size(g_boot_bar, 288, 10);
-    lv_obj_set_pos(g_boot_bar, 16, 150);
-    lv_obj_set_style_bg_color(g_boot_bar, lv_color_hex(0x1E2338), 0);
-    lv_obj_set_style_bg_opa(g_boot_bar, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(g_boot_bar, 0, 0);
-    lv_obj_set_style_radius(g_boot_bar, 4, 0);
-    lv_obj_set_style_bg_color(g_boot_bar, lv_color_hex(0x2196f3), LV_PART_INDICATOR);
-    lv_obj_set_style_bg_opa(g_boot_bar, LV_OPA_COVER, LV_PART_INDICATOR);
-    lv_obj_set_style_radius(g_boot_bar, 4, LV_PART_INDICATOR);
-    lv_bar_set_range(g_boot_bar, 0, 100);
-    lv_bar_set_value(g_boot_bar, 40, LV_ANIM_OFF);   /* 初始: 连接中 */
+    /* 连接进度条(无文字): 仅正常联网模式显示 —— 配网/出厂模式的 logo
+     * 保持干净(纯 logo 2 秒); 位置原状态小字处 (16,150), 高 10, 可视区
+     * 0~189 内; 轨道深色底 + 指示器填充时钟蓝 0x2196f3(主界面时钟同色) */
+    g_boot_bar = NULL;
+    if (!prov_is_active()) {
+        g_boot_bar = lv_bar_create(g_boot_scr);
+        lv_obj_set_size(g_boot_bar, 288, 10);
+        lv_obj_set_pos(g_boot_bar, 16, 150);
+        lv_obj_set_style_bg_color(g_boot_bar, lv_color_hex(0x1E2338), 0);
+        lv_obj_set_style_bg_opa(g_boot_bar, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(g_boot_bar, 0, 0);
+        lv_obj_set_style_radius(g_boot_bar, 4, 0);
+        lv_obj_set_style_bg_color(g_boot_bar, lv_color_hex(0x2196f3), LV_PART_INDICATOR);
+        lv_obj_set_style_bg_opa(g_boot_bar, LV_OPA_COVER, LV_PART_INDICATOR);
+        lv_obj_set_style_radius(g_boot_bar, 4, LV_PART_INDICATOR);
+        lv_bar_set_range(g_boot_bar, 0, 100);
+        lv_bar_set_value(g_boot_bar, 40, LV_ANIM_OFF);   /* 初始: 连接中 */
+    }
 
     lv_scr_load(g_boot_scr);
     lv_timer_handler();         /* 渲染 logo 首帧: 完整上屏后再启 WiFi, 无 SPI 抢占 */
