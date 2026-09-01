@@ -243,15 +243,14 @@ static void boot_logo_show(void)
     lv_obj_set_pos(im, 0, 0);
 
     g_boot_st = lv_label_create(g_boot_scr);
-    /* 对齐到可视区底部: 面板横用后仅 0~189 行可见(img_upload.h IMG_WALL_H),
-     * LVGL 屏高 220, 底部 30 行物理不可见 —— 偏移 -30 让黑条贴住可视区底边 */
-    lv_obj_align(g_boot_st, LV_ALIGN_BOTTOM_MID, 0, -(H - 190));
+    /* 与配网页状态小字一致(provision.c p_state_lbl): 18px 中文字库、
+     * 灰色 0x9AA0B4、左上 (16,150) —— 该位置在可视区内(可见 0~189 行) */
     lv_obj_set_style_text_font(g_boot_st, &lv_font_cn18, 0);
-    lv_obj_set_style_text_color(g_boot_st, lv_color_white(), 0);
-    lv_obj_set_style_bg_color(g_boot_st, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(g_boot_st, LV_OPA_60, 0);
-    lv_obj_set_style_pad_all(g_boot_st, 3, 0);
+    lv_obj_set_style_text_color(g_boot_st, lv_color_hex(0x9AA0B4), 0);
+    lv_label_set_long_mode(g_boot_st, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(g_boot_st, 288);
     lv_label_set_text(g_boot_st, "正在连接 WiFi...");
+    lv_obj_align(g_boot_st, LV_ALIGN_TOP_LEFT, 16, 150);
 
     lv_scr_load(g_boot_scr);
     lv_timer_handler();         /* 渲染 logo 首帧: 完整上屏后再启 WiFi, 无 SPI 抢占 */
